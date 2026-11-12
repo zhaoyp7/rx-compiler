@@ -230,4 +230,11 @@ void Module::addVecType() {
   addStructType("%struct.Vec", {"ptr", "i32", "i32"});
 }
 
+const std::vector<NamedType> &Module::getTypes() const {
+  return types;
+}
+const std::vector<Function> &Module::getFunctions() const {
+  return functions;
+}
+
 } // namespace rx::ir

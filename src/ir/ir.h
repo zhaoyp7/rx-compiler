@@ -80,6 +80,9 @@ public:
   bool validate() const;
   bool print(std::ostream &out) const;
 
+  const std::vector<NamedType> &getTypes() const;
+  const std::vector<Function> &getFunctions() const;
+
 private:
   std::vector<NamedType> types;
   std::vector<Function> functions;

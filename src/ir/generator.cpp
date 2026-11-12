@@ -2130,8 +2130,7 @@ ir::LowerResult coerceValueToType(ir::LowerResult value, TypeId actualType,
   return value;
 }
 } // namespace
-bool IrGenerator::generate(std::ostream &out) {
-  ir::Module module;
+bool IrGenerator::buildModule(ir::Module &module) {
   ir::TypeMapper types(analyzer);
   module.addVecType();
   module.addDeclaration("get_i32", "i32", {});
@@ -2313,6 +2312,17 @@ bool IrGenerator::generate(std::ostream &out) {
     builder.retVoid();
   }
   module.addEntryWrapper();
+  if (!module.validate()) {
+    return false;
+  }
+  return true;
+}
+
+bool IrGenerator::generate(std::ostream &out) {
+  ir::Module module;
+  if (!buildModule(module)) {
+    return false;
+  }
   if (!module.print(out)) {
     std::cerr << "failed to emit a valid IR module\n";
     return false;
