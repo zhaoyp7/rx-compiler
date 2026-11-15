@@ -11,7 +11,9 @@
 
 #include "ast/builder.h"
 #include "ast/dump.h"
+#include "codegen/backend.h"
 #include "ir/generator.h"
+#include "ir/ir.h"
 #include "sema/analyzer.h"
 
 int main(int argc, char** argv) {
@@ -84,6 +86,38 @@ int main(int argc, char** argv) {
         rx::IrGenerator generator(result.crate, analyzer);
         if (!generator.generate(output)) {
             std::cerr << "failed to generate IR\n";
+            return 1;
+        }
+        output.flush();
+        return output ? 0 : 1;
+    }
+    if (options->stage == "codegen") {
+        if (!options->hasOutput) {
+            std::cerr << "--stage codegen requires -o <output>\n";
+            return 1;
+        }
+        rx::ASTBuilder builder;
+        rx::BuildResult result = builder.build(tree);
+        if (!result.ok) {
+            return 1;
+        }
+        rx::SemanticAnalyzer analyzer;
+        if (!analyzer.run(result.crate)) {
+            return 1;
+        }
+        rx::ir::Module module;
+        rx::IrGenerator generator(result.crate, analyzer);
+        if (!generator.buildModule(module)) {
+            std::cerr << "failed to build IR for codegen\n";
+            return 1;
+        }
+        std::ofstream output(options->output, std::ios::binary);
+        if (!output) {
+            std::cerr << "cannot open output file: " << options->output << "\n";
+            return 1;
+        }
+        if (!rx::codegen::generateAssembly(module, output)) {
+            std::cerr << "failed to generate assembly\n";
             return 1;
         }
         output.flush();
