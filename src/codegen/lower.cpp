@@ -93,17 +93,13 @@ bool MirLowerer::collectSignatures(const ir::Module &module) {
                             function.isDeclaration, abi)) {
       return false;
     }
-    if (abi.returnKind != ReturnKind::Void &&
-        !isWordType(abi.returnType, arena)) {
+    if (abi.returnKind == ReturnKind::Indirect) {
       return false;
     }
     for (const auto &argument : abi.arguments) {
-      if (!isWordType(argument.type, arena)) {
+      if (argument.indirect) {
         return false;
       }
-    }
-    if (abi.arguments.size() > 8) {
-      return false;
     }
     signatures[name] = abi;
   }

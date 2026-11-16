@@ -134,7 +134,13 @@ bool AssemblyEmitter::emitFunction(const MFunction &function,
   for (int i = 0; i < (int)function.parameters.size(); i++) {
     const MParameter &parameter = function.parameters[i];
     const ABIArgument &argument = function.abi.arguments[i];
-    storeVReg(frame, parameter.incoming, argument.location.reg);
+    if (argument.location.kind == ArgLocationKind::Register) {
+      storeVReg(frame, parameter.incoming, argument.location.reg);
+    } else if (argument.location.kind == ArgLocationKind::Stack) {
+      int offest = frame.frameSize + argument.location.stackOffset;
+      emitLoadWord(PhysReg::T0, offest);
+      storeVReg(frame, parameter.incoming, PhysReg::T0);
+    }
   }
   for (int i = 0; i < (int)function.blocks.size(); i++) {
     out << blockLabel(functionIndex, i) << ":\n";
@@ -197,8 +203,13 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
   } else if (op == MOpcode::Call) {
     const CallInfo &call = instruction.call;
     for (int i = 0; i < (int)call.arguments.size(); i++) {
-      loadVReg(frame, call.arguments[i].index,
-               call.abi.arguments[i].location.reg);
+      const ABIArgument &argument = call.abi.arguments[i];
+      if (argument.location.kind == ArgLocationKind::Register) {
+        loadVReg(frame, call.arguments[i].index, argument.location.reg);
+      } else {
+        loadVReg(frame, call.arguments[i].index, PhysReg::T0);
+        emitStoreWord(PhysReg::T0, argument.location.stackOffset);
+      }
     }
     out << "  call " << call.callee << '\n';
     if (call.abi.returnKind == ReturnKind::Scalar) {
