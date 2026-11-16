@@ -38,6 +38,7 @@ private:
   std::string blockLabel(int funcIdx, int blockIdx) const;
   std::string returnLabel(int funcIdx) const;
 
+  int branchCounter = 0;
   std::ostream &out;
 };
 

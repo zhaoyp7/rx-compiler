@@ -4,8 +4,45 @@
 #include "codegen/lower.h"
 #include "codegen/mir.h"
 #include <ostream>
+#include <string>
 
 namespace rx::codegen {
+namespace {
+const char *binaryMnemonic(MOpcode opcode) {
+  if (opcode == MOpcode::Add) {
+    return "add";
+  } else if (opcode == MOpcode::Sub) {
+    return "sub";
+  } else if (opcode == MOpcode::Mul) {
+    return "mul";
+  } else if (opcode == MOpcode::Div) {
+    return "div";
+  } else if (opcode == MOpcode::Divu) {
+    return "divu";
+  } else if (opcode == MOpcode::Rem) {
+    return "rem";
+  } else if (opcode == MOpcode::Remu) {
+    return "remu";
+  } else if (opcode == MOpcode::And) {
+    return "and";
+  } else if (opcode == MOpcode::Or) {
+    return "or";
+  } else if (opcode == MOpcode::Xor) {
+    return "xor";
+  } else if (opcode == MOpcode::Sll) {
+    return "sll";
+  } else if (opcode == MOpcode::Srl) {
+    return "srl";
+  } else if (opcode == MOpcode::Sra) {
+    return "sra";
+  } else if (opcode == MOpcode::Slt) {
+    return "slt";
+  } else if (opcode == MOpcode::Sltu) {
+    return "sltu";
+  }
+  return nullptr;
+}
+} // namespace
 
 int alignTo(int value, int align) {
   return (value + align - 1) / align * align;
@@ -84,6 +121,7 @@ void AssemblyEmitter::storeVReg(const FrameLayout &frame, VReg value,
 }
 bool AssemblyEmitter::emitFunction(const MFunction &function,
                                    int functionIndex) {
+  branchCounter = 0;
   FrameLayout frame;
   computeFrame(function, frame);
   std::string epilogue = returnLabel(functionIndex);
@@ -119,7 +157,13 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
                                       const MInstruction &instruction,
                                       int functionIndex) {
   auto op = instruction.opcode;
-  if (op == MOpcode::LoadImm) {
+  const char *binary = binaryMnemonic(op);
+  if (binary != nullptr) {
+    loadVReg(frame, instruction.operands[0].index, PhysReg::T0);
+    loadVReg(frame, instruction.operands[1].index, PhysReg::T1);
+    out << "  " << binary << " t0, t0, t1\n";
+    storeVReg(frame, instruction.result, PhysReg::T0);
+  } else if (op == MOpcode::LoadImm) {
     std::int64_t bits = instruction.operands[0].bits;
     if (bits >= 0x80000000) {
       bits -= (1ll << 32);
@@ -138,10 +182,18 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
     loadVReg(frame, instruction.operands[0].index, PhysReg::T0);
     out << "  lw t1, 0(t0)" << '\n';
     storeVReg(frame, instruction.result, PhysReg::T1);
+  } else if (op == MOpcode::Load8) {
+    loadVReg(frame, instruction.operands[0].index, PhysReg::T0);
+    out << "  lbu t1, 0(t0)" << '\n';
+    storeVReg(frame, instruction.result, PhysReg::T1);
   } else if (op == MOpcode::Store32) {
     loadVReg(frame, instruction.operands[0].index, PhysReg::T0);
     loadVReg(frame, instruction.operands[1].index, PhysReg::T1);
     out << "  sw t0, 0(t1)" << '\n';
+  } else if (op == MOpcode::Store8) {
+    loadVReg(frame, instruction.operands[0].index, PhysReg::T0);
+    loadVReg(frame, instruction.operands[1].index, PhysReg::T1);
+    out << "  sb t0, 0(t1)" << '\n';
   } else if (op == MOpcode::Call) {
     const CallInfo &call = instruction.call;
     for (int i = 0; i < (int)call.arguments.size(); i++) {
@@ -160,6 +212,20 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
       loadVReg(frame, instruction.operands[0].index, PhysReg::A0);
     }
     out << "  j " << returnLabel(functionIndex) << '\n';
+  } else if (op == MOpcode::Branch) {
+    std::string label = ".Lrx_f" + std::to_string(functionIndex) + "_branch" +
+                        std::to_string(branchCounter) + "_false";
+    branchCounter++;
+    VReg cond = instruction.operands[0].index;
+    int thenBlock = instruction.operands[1].index;
+    int elseBlock = instruction.operands[2].index;
+    loadVReg(frame, cond, PhysReg::T0);
+    out << "  beq t0, zero, " << label << '\n';
+    out << "  j " << blockLabel(functionIndex, thenBlock) << '\n';
+    out << "  " << label << ":\n";
+    out << "  j " << blockLabel(functionIndex, elseBlock) << '\n';
+  } else if (op == MOpcode::Unreachable) {
+    out << "  .word 0\n";
   } else {
     return false;
   }

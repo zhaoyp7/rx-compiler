@@ -25,6 +25,12 @@ private:
   bool lowerFunction(const ir::Function &source, MFunction &out);
   bool lowerInstruction(const ir::Instruction &instruction,
                         FunctionContext &context, MBasicBlock &block);
+  bool lowerBinary(const ir::Instruction &instruction, FunctionContext &context,
+                   MBasicBlock &block);
+  bool lowerCompare(const ir::Instruction &instruction,
+                    FunctionContext &context, MBasicBlock &block);
+  bool lowerCast(const ir::Instruction &instruction, FunctionContext &context,
+                 MBasicBlock &block);
   void materialize(const DecodedOperand &operand, FunctionContext &context,
                    MBasicBlock &block, VReg &out);
 
