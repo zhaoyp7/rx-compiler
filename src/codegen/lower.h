@@ -17,6 +17,7 @@ private:
     MFunction &function;
     FunctionValueTypes valueTypes;
     std::unordered_map<std::string, VReg> valueRegs;
+    std::unordered_map<std::string, FrameIndex> valueObjects;
     std::unordered_map<std::string, int> blockIndices;
   };
 
@@ -31,8 +32,18 @@ private:
                     FunctionContext &context, MBasicBlock &block);
   bool lowerCast(const ir::Instruction &instruction, FunctionContext &context,
                  MBasicBlock &block);
+  bool lowerGep(const ir::Instruction &instruction, FunctionContext &context,
+                MBasicBlock &block);
+  bool lowerCall(const ir::Instruction &instruction, FunctionContext &context,
+                 MBasicBlock &block);
   void materialize(const DecodedOperand &operand, FunctionContext &context,
                    MBasicBlock &block, VReg &out);
+  bool registerValue(const std::string &name, CgTypeId type,
+                     FunctionContext &context);
+  void appendFrameAddress(VReg destination, FrameIndex object,
+                          MBasicBlock &block);
+  bool appendAggregateCopy(VReg destination, VReg source, CgTypeId type,
+                           FunctionContext &context, MBasicBlock &block);
 
   CgTypeArena &arena;
   TypeParser &parser;

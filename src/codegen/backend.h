@@ -35,6 +35,8 @@ private:
   void emitStoreWord(PhysReg source, int offset);
   void emitFrameAddress(PhysReg destination, int offset);
   void emitAdjustStack(int amount);
+  void saveIncomingArgument(const FrameLayout &frame,
+                            const ArgLocation &location, VReg destination);
   std::string blockLabel(int funcIdx, int blockIdx) const;
   std::string returnLabel(int funcIdx) const;
 

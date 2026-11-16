@@ -131,16 +131,14 @@ bool AssemblyEmitter::emitFunction(const MFunction &function,
   if (frame.raOffset >= 0) {
     emitStoreWord(PhysReg::Ra, frame.raOffset);
   }
+  if (function.abi.returnKind == ReturnKind::Indirect) {
+    saveIncomingArgument(frame, function.abi.hiddenReturn,
+                         function.hiddenReturn);
+  }
   for (int i = 0; i < (int)function.parameters.size(); i++) {
     const MParameter &parameter = function.parameters[i];
     const ABIArgument &argument = function.abi.arguments[i];
-    if (argument.location.kind == ArgLocationKind::Register) {
-      storeVReg(frame, parameter.incoming, argument.location.reg);
-    } else if (argument.location.kind == ArgLocationKind::Stack) {
-      int offest = frame.frameSize + argument.location.stackOffset;
-      emitLoadWord(PhysReg::T0, offest);
-      storeVReg(frame, parameter.incoming, PhysReg::T0);
-    }
+    saveIncomingArgument(frame, argument.location, parameter.incoming);
   }
   for (int i = 0; i < (int)function.blocks.size(); i++) {
     out << blockLabel(functionIndex, i) << ":\n";
@@ -202,6 +200,10 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
     out << "  sb t0, 0(t1)" << '\n';
   } else if (op == MOpcode::Call) {
     const CallInfo &call = instruction.call;
+    if (call.abi.returnKind == ReturnKind::Indirect) {
+      int offset = frame.objectOffsets[call.resultObject];
+      emitFrameAddress(call.abi.hiddenReturn.reg, offset);
+    }
     for (int i = 0; i < (int)call.arguments.size(); i++) {
       const ABIArgument &argument = call.abi.arguments[i];
       if (argument.location.kind == ArgLocationKind::Register) {
@@ -212,7 +214,8 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
       }
     }
     out << "  call " << call.callee << '\n';
-    if (call.abi.returnKind == ReturnKind::Scalar) {
+    if (call.abi.returnKind == ReturnKind::Scalar &&
+        instruction.result != InvalidVReg) {
       storeVReg(frame, instruction.result, PhysReg::A0);
     }
   } else if (op == MOpcode::Jump) {
@@ -284,6 +287,17 @@ std::string AssemblyEmitter::blockLabel(int funcIdx, int blockIdx) const {
 }
 std::string AssemblyEmitter::returnLabel(int funcIdx) const {
   return ".Lrx_f" + std::to_string(funcIdx) + "_return";
+}
+void AssemblyEmitter::saveIncomingArgument(const FrameLayout &frame,
+                                           const ArgLocation &location,
+                                           VReg destination) {
+  if (location.kind == ArgLocationKind::Register) {
+    storeVReg(frame, destination, location.reg);
+  } else if (location.kind == ArgLocationKind::Stack) {
+    int offset = frame.frameSize + location.stackOffset;
+    emitLoadWord(PhysReg::T0, offset);
+    storeVReg(frame, destination, PhysReg::T0);
+  }
 }
 
 } // namespace rx::codegen
