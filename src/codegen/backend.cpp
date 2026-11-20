@@ -250,12 +250,12 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
     }
   } else if (op == MOpcode::Jump) {
     int target = instruction.operands[0].index;
-    out << "  j " << blockLabel(functionIndex, target) << '\n';
+    out << "  tail " << blockLabel(functionIndex, target) << '\n';
   } else if (op == MOpcode::Return) {
     if (function.abi.returnKind == ReturnKind::Scalar) {
       loadVReg(frame, instruction.operands[0].index, PhysReg::A0);
     }
-    out << "  j " << returnLabel(functionIndex) << '\n';
+    out << "  tail " << returnLabel(functionIndex) << '\n';
   } else if (op == MOpcode::Branch) {
     std::string label = ".Lrx_f" + std::to_string(functionIndex) + "_branch" +
                         std::to_string(branchCounter) + "_false";
@@ -265,9 +265,9 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
     int elseBlock = instruction.operands[2].index;
     loadVReg(frame, cond, PhysReg::T0);
     out << "  beq t0, zero, " << label << '\n';
-    out << "  j " << blockLabel(functionIndex, thenBlock) << '\n';
+    out << "  tail " << blockLabel(functionIndex, thenBlock) << '\n';
     out << "  " << label << ":\n";
-    out << "  j " << blockLabel(functionIndex, elseBlock) << '\n';
+    out << "  tail " << blockLabel(functionIndex, elseBlock) << '\n';
   } else if (op == MOpcode::Unreachable) {
     out << "  .word 0\n";
   } else {

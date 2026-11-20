@@ -2,7 +2,7 @@
 
 > 对应第 12 周 CodeGen 验收，承接已经实现的 LLVM IR lowering。
 > 目标：同一份内存 LLVM IR → 自研机器 IR（MIR）→ RV32IM 汇编 → REIMU。
-> 本文是实施计划；复选框表示待完成工作，不能据此认定功能或测试已经通过。
+> 前半部分保留分步实施参考；当前完成情况、实际命令和证据见第 4 节 C10 验收记录。
 > 编译器核心代码自己写；本文给出做法、作用和验收点，不提供整段后端实现。
 
 ---
@@ -23,8 +23,8 @@
 Box/Vec、clone/eq 已经降成普通 LLVM IR，后端应编译这些指令，不另写一套 AST
 容器 lowering 或类型化汇编运行时。
 
-`docs/PLAN.md` §7 中的“AST/HIR → MIR”和“Box/Vec/derive 运行时汇编”是早期设想。
-本阶段采用下图的衔接方式；完成时再同步总计划的进度和术语。
+早期的“AST/HIR → MIR”和“Box/Vec/derive 运行时汇编”设想已在总计划中更新。
+实际采用下图的衔接方式，复用前端已构建的内存 Module。
 
 ```text
 .rx → ANTLR → AST → SemanticAnalyzer
@@ -53,7 +53,9 @@ Box/Vec、clone/eq 已经降成普通 LLVM IR，后端应编译这些指令，�
                  与期望 stdout 比对
 ```
 
-### 0.2 编写本计划时的仓库现状
+### 0.2 编写本计划时的仓库现状（历史起点）
+
+以下描述初始状态，当前状态见第 4 节；不代表这些接口仍未实现。
 
 | 项目 | 现状 | 对后端的影响 |
 | --- | --- | --- |
@@ -534,8 +536,9 @@ make test FILTER=custom:codegen STAGE=codegen
    - 注意：若 s0 用作帧指针，应从可分配集合排除；聚合存储和地址被引用的对象暂不提升成一组寄存器。
 
 3. **处理固定寄存器与参数搬运**
-   - 做法：将调用参数、a0 返回、ra 和指令展开所需寄存器作为约束；从分配位置到参数位置
-     使用正确的并行复制处理。栈帧在 spill 和保存集合确定后最终计算。
+   - 做法：将调用参数、a0 返回、ra 和指令展开所需寄存器作为约束；当前只分配 s 寄存器，
+     到 a 寄存器的搬运可按顺序完成。将来分配 a 寄存器时再处理并行复制。栈帧在 spill
+     和保存集合确定后最终计算。
    - 作用：避免分配器输出合法，汇编展开时却覆盖仍存活值。
 
 4. **保留全栈对照方式**
@@ -546,10 +549,10 @@ make test FILTER=custom:codegen STAGE=codegen
 
 **验收**：
 
-- [ ] 循环、分支合流、递归、连续调用和高寄存器压力均通过。
-- [ ] 分配前后官方/自定义 CodeGen 全绿，IR 输出路径无变化。
-- [ ] 通过临时检查、调试器和生成汇编可说明值分配、spill、帧大小、保存集合和每次 call 的破坏。
-- [ ] 记录至少一组有代表性的访存/帧大小变化，能解释分配器为何正确。
+- [x] 循环、分支合流、递归、连续调用和高寄存器压力均通过。
+- [x] 分配前后官方/自定义 CodeGen 全绿，IR 输出路径无变化。
+- [x] 通过临时检查、调试器和生成汇编可说明值分配、spill、帧大小、保存集合和每次 call 的破坏。
+- [x] 记录至少一组有代表性的访存/帧大小变化，能解释分配器为何正确。
 
 ---
 
@@ -667,3 +670,150 @@ CodeGen 路径保留 `program.s`，IR 路径保留 `program.ll` 及 Clang 生成
 
 进入阶段四前，保留完整的正确性基线和可复现性能记录；优化应建立在这些接口和
 语义约定上，逐项实现并对照官方/自定义 CodeGen 回归。
+
+---
+
+## 4. C10 实际验收记录（2026-11-20）
+
+### 4.1 版本、工具与验证范围
+
+基于 `da16bb6`（C9 线性扫描已提交），本次额外修复 backend.cpp 的四处内部目标转移：
+`j` 改为可远距离展开的 `tail`。未改动前端、IR、布局、ABI 或分配算法。
+Clang 为 Ubuntu clang 22.1.8，目标参数固定为
+`--target=riscv32-unknown-elf -march=rv32im -mabi=ilp32`。
+
+所有执行使用同一预构建的 REIMU，内存 256 MiB、栈 1 MiB；没有放宽资源限制。
+先构建一次编译器，再在 make 中将 BUILD 覆盖为复制预生成 runtime，RUN 直接调用
+同一个 REIMU 二进制，避免重复构建和并行 xmake 启动。编译器、runtime、REIMU 的
+SHA256、完整性能命令和逐源码/输入数据保存于 [codegen-baseline.json](codegen-baseline.json)。
+
+| 本次检查 | 结果 | 本地日志或产物 |
+| --- | --- | --- |
+| CodeGen stack | 230 源码 / 294 次运行通过 | `target/tests/run-xg_qjco7` |
+| CodeGen linear | 230 源码 / 294 次运行通过 | `target/tests/run-_b4fbzhr` |
+| IR | 230 源码 / 294 次运行通过 | `target/tests/run-oe2sox97` |
+| Semantic | 官方 236 + 自定义 124 = 360 通过 | `target/tests/run-h5o1x3qn` |
+| Clang 集成汇编器 | 修复后两模式共 460 份程序汇编通过 | `target/tests/c10-validation-_w5ze65p/repro-assembly` |
+| 本地控制流重定位 | 460 份目标文件的 BRANCH/JAL/CALL_PLT 距离检查通过 | 同上 `assembly-summary.json` |
+| Runtime 汇编 | 已提交的 runtime/runtime.s 通过相同目标的 Clang 汇编检查 | `target/tests/c10-validation-_w5ze65p/runtime-check` |
+| 额外边界执行 | 两种模式共 14 次执行通过，原程序输出不变 | `target/tests/c10-validation-_w5ze65p/boundaries` |
+
+CodeGen 每种模式均包括官方 60 个源码 / 115 次运行、自定义 170 个源码 / 179 次运行。
+语义回归在远跳转修复前执行；此后只改了 CodeGen 的汇编输出，不涉及语义路径。
+临时日志与生成的大测试不入库；本节及 JSON 保存可追溯的结果与命令。
+
+### 4.2 真实编码与远控制流问题
+
+首先复用 C9 生成的两模式 460 份汇编，全部可被 Clang 汇编；随后用合法 Rx 源码
+生成一个含 70000 次 print_i32 调用的大循环，发现原来的 `j` 在早返回和跨循环体转移
+处超过 JAL 距离范围。Clang 仍能输出带重定位的 `.o`，但 REIMU 实际链接失败。
+
+因此修复 Jump、Return 和 Branch 的两条目标转移，统一使用 `tail label`。该伪指令
+保留 ra，远距离可展开为使用 t1 的 auipc/jalr；t1 未参与寄存器分配。原先的条件
+beq 只跨过一个目标转移展开，仍在短分支范围内。这里没有实现源码尾递归优化。
+
+修复后重新生成并检查全部 460 份汇编，统计到同节本地控制流重定位：BRANCH 1218 个、
+JAL 0 个、CALL_PLT 6406 个，最大本地跨度 740350 字节。每条位移按对应编码范围检查，
+不能将不同指令统一套用 JAL 限制。外部调用不由本地符号距离检查推断最终地址。
+
+额外大循环的最大本地控制流跨度为 stack 3067974 字节、linear 1400370 字节，均超过
+JAL 范围。两模式分别实际运行三个输入：负数早返回、零跳过循环、正数执行循环体并
+回跳，再退出输出 7；全部链接、运行及输出检查通过。
+
+本次覆盖了 Clang 集成汇编编码、本地重定位距离及 REIMU 实际链接执行，没有额外
+进行完整 ELF 程序链接或硬件运行。
+
+### 4.3 大栈帧、递归与外部 ABI
+
+大帧复用 `comprehensive-large-frame`；最大全栈函数帧 119168 字节，linear 为 50736
+字节，均覆盖 12 位立即数无法直接表达的栈调整、对象地址和保存/溢出槽访问。
+这些汇编已通过 Clang 编码检查和 REIMU 运行，不新增重复的偏移检查框架。
+
+递归栈峰值采用仅用于开发检查的汇编插桩：记录生成程序和 runtime 固定帧分配后的
+最低 sp，与入口 sp 比较；不修改编译器或 REIMU。下表包含目标程序/runtime 的可见帧，
+不包含 REIMU 宿主内部栈；不计测量入口额外的 16 字节观察帧，检查预算时已补上。
+
+| 边界程序 / 输入 | stack 峰值（字节） | linear 峰值（字节） |
+| --- | ---: | ---: |
+| 自定义递归，n=64，各层保留 `[i32; 128]` | 206992 | 102992 |
+| 官方 live-state-calls，deep 输入 | 19440 | 4544 |
+| 官方 comprehensive-large-frame | 119200 | 50768 |
+
+这是指定输入的实际峰值，不是任意递归深度的资源保证。三组两模式均在 1 MiB 栈内，
+输出与未插桩程序一致。插桩后的 cycles 不用于性能对比。
+
+外部 ABI 另用手写 ILP32 caller 调用真实编译的 13 参数标量函数：a0–a7 与 5 个栈参数
+共同求和应返回 91，全部 s0–s11 放入独立哨兵，检查调用后均保持，sp 恢复且按 16
+字节对齐。两模式均通过。完整 CodeGen 回归继续覆盖 runtime I/O、分配、memmove、
+聚合隐藏返回指针、跨第八参数边界及调用前后的活跃值。
+
+### 4.4 性能对照
+
+相同编译器、runtime、REIMU、源码和输入下，分别使用 stack/linear 执行全部 294 组
+输入。使用未插桩的 runner profile，所有输出按预期逐字节匹配。
+
+| 指标 | stack | linear | 降幅 |
+| --- | ---: | ---: | ---: |
+| 动态访存指令 `# mem` | 689415 | 222602 | 67.71% |
+| REIMU 总 cycles | 45479414 | 15835198 | 65.18% |
+| 最大单函数静态帧（字节） | 119168 | 50736 | 57.42% |
+| 全部函数静态帧之和（字节） | 223648 | 91536 | 59.07% |
+
+`# mem` 是动态 load/store 指令数，不是传输字节数，也不包含 libcMem 在模拟器内部完成的内存操作；
+cycles 是 REIMU 模拟计数。静态帧之和只用于比较槽位开销，不代表最大动态栈使用。
+四处远跳转修复没有改变这批已有用例的性能统计。
+
+代表数据：
+
+| 用例 / 输入 | 函数静态帧 stack → linear | 访存 stack → linear | cycles stack → linear |
+| --- | ---: | ---: | ---: |
+| loop-state-merges / all-edges | 800 → 160 | 43137 → 14317 | 2781748 → 966114 |
+| live-state-calls / deep | 2240 → 496 | 188541 → 78667 | 12241943 → 5269300 |
+| comprehensive-large-frame / long-branch | 119168 → 50736 | 45342 → 6825 | 3117583 → 575517 |
+
+完整逐用例数据与版本指纹见 [codegen-baseline.json](codegen-baseline.json)。
+这份数据是 CodeGen 集合基线，本次没有运行 official:optimization 集合，不能据此
+宣称完成 Optimize 验收或推断其性能。
+
+### 4.5 复现命令
+
+先构建编译器和 REIMU，后者可复用当前已构建版本：
+
+```bash
+cmake --build build -j8
+# 只有尚未构建 REIMU 时需要：
+xmake f -y -P vendor/REIMU -m release -o target/reimu
+xmake -y -P vendor/REIMU
+```
+
+本次完整 CodeGen 命令（两种模式），先构建后保持编译器不变：
+
+```bash
+for mode in stack linear; do
+  make test STAGE=codegen FILTER= \
+    CODEGEN="./build/rxc --stage codegen {source} --regalloc $mode -o {output}" \
+    BUILD='cp runtime/runtime.s {runtime}' \
+    RUN='target/reimu/linux/x86_64/release/reimu --memory=256M --stack=1M -f {output},{runtime} -o {stdout} -p {profile} 1>&2'
+done
+make test STAGE=ir FILTER= \
+  BUILD='cp runtime/runtime.s {runtime}' \
+  RUN='target/reimu/linux/x86_64/release/reimu --memory=256M --stack=1M -f {output},{runtime} -o {stdout} -p {profile} 1>&2'
+make test STAGE=semantic FILTER=official:semantic,custom:semantic \
+  BUILD='cp runtime/runtime.s {runtime}'
+```
+
+批量检查复用已生成的 program.s。将下面的 run 目录换为本机对应模式的实际日志目录：
+
+```bash
+python3 scripts/check_codegen_boundaries.py \
+  --assembly-run target/tests/run-xg_qjco7 \
+  --assembly-run target/tests/run-_b4fbzhr \
+  --output-dir target/tests/c10-assembly-recheck
+# 独立生成、编译和执行边界验收，并输出栈峰值汇总
+python3 scripts/check_codegen_boundaries.py \
+  --output-dir target/tests/c10-boundary-recheck
+git diff --check
+```
+
+脚本依赖开发环境的 clang-22、llvm-readobj-22，不加入正式 CodeGen 编译路径或评测
+BUILD。大源码、汇编、目标文件和插桩产物均留在 target/tests 中。
