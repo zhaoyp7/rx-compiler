@@ -1,7 +1,6 @@
 #pragma once
 
 #include "codegen/abi.h"
-#include <iosfwd>
 
 namespace rx::codegen {
 
@@ -85,8 +84,5 @@ bool mayReadMemory(const MInstruction &instruction);
 bool mayWriteMemory(const MInstruction &instruction);
 bool hasSideEffects(const MInstruction &instruction);
 const std::vector<PhysReg> &getClobbers(const MInstruction &instruction);
-const char *opcodeName(MOpcode opcode);
-void printOperand(std::ostream &out, const MOperand &operand);
-void printFunction(std::ostream &out, const MFunction &function);
 
 } // namespace rx::codegen

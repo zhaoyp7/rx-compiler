@@ -116,7 +116,10 @@ int main(int argc, char** argv) {
             std::cerr << "cannot open output file: " << options->output << "\n";
             return 1;
         }
-        if (!rx::codegen::generateAssembly(module, output)) {
+        const auto mode = options->regalloc == "stack"
+                              ? rx::codegen::AllocationMode::Stack
+                              : rx::codegen::AllocationMode::LinearScan;
+        if (!rx::codegen::generateAssembly(module, output, mode)) {
             std::cerr << "failed to generate assembly\n";
             return 1;
         }
