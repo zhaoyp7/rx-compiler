@@ -47,8 +47,7 @@ const char *binaryMnemonic(MOpcode opcode) {
 int alignTo(int value, int align) {
   return (value + align - 1) / align * align;
 }
-void computeFrame(const MFunction &function,
-                  const RegisterAllocation &allocation, FrameLayout &out) {
+void computeFrame(const MFunction &function, FrameLayout &out) {
   FrameLayout res;
   int cur = 0;
   bool saveRa = false;
@@ -76,15 +75,8 @@ void computeFrame(const MFunction &function,
     cur += object.size;
   }
   for (int i = 1; i < (int)function.vregs.size(); i++) {
-    if (allocation.registers[i] == PhysReg::Invalid) {
-      cur = alignTo(cur, 4);
-      res.spillOffsets[i] = cur;
-      cur += 4;
-    }
-  }
-  for (auto reg : allocation.usedCalleeSaved) {
     cur = alignTo(cur, 4);
-    res.savedRegisters.push_back(SavedRegister{reg, cur});
+    res.spillOffsets[i] = cur;
     cur += 4;
   }
   if (saveRa) {
@@ -95,21 +87,19 @@ void computeFrame(const MFunction &function,
   res.frameSize = alignTo(cur, 16);
   out = res;
 }
-bool generateAssembly(const ir::Module &module, std::ostream &out,
-                      AllocationMode mode) {
+bool generateAssembly(const ir::Module &module, std::ostream &out) {
   CgTypeArena arena;
   TypeParser parser(arena);
   LayoutComputer layouts(arena, parser);
   MirLowerer lowerer(arena, parser, layouts);
   MModule machine;
-  AssemblyEmitter emitter(out, mode);
+  AssemblyEmitter emitter(out);
   if (!lowerer.lower(module, machine)) {
     return false;
   }
   return emitter.emit(machine);
 }
-AssemblyEmitter::AssemblyEmitter(std::ostream &out, AllocationMode mode)
-    : mode(mode), out(out) {}
+AssemblyEmitter::AssemblyEmitter(std::ostream &out) : out(out) {}
 bool AssemblyEmitter::emit(const MModule &module) {
   out << ".text" << '\n';
   for (int i = 0; i < (int)module.functions.size(); i++) {
@@ -121,42 +111,25 @@ bool AssemblyEmitter::emit(const MModule &module) {
 }
 void AssemblyEmitter::loadVReg(const FrameLayout &frame, VReg value,
                                PhysReg destination) {
-
-  PhysReg source = allocation.registers[value];
-  if (source == PhysReg::Invalid) {
-    int offest = frame.spillOffsets[value];
-    emitLoadWord(destination, offest);
-  } else if (source != destination) {
-    out << "  mv " << registerName(destination) << ", " << registerName(source)
-        << '\n';
-  }
+  int offest = frame.spillOffsets[value];
+  emitLoadWord(destination, offest);
 }
 void AssemblyEmitter::storeVReg(const FrameLayout &frame, VReg value,
                                 PhysReg source) {
-  PhysReg destination = allocation.registers[value];
-  if (destination == PhysReg::Invalid) {
-    int offest = frame.spillOffsets[value];
-    emitStoreWord(source, offest);
-  } else if (source != destination) {
-    out << "  mv " << registerName(destination) << ", " << registerName(source)
-        << '\n';
-  }
+  int offest = frame.spillOffsets[value];
+  emitStoreWord(source, offest);
 }
 bool AssemblyEmitter::emitFunction(const MFunction &function,
                                    int functionIndex) {
   branchCounter = 0;
   FrameLayout frame;
-  allocation = allocateRegisters(function, mode);
-  computeFrame(function, allocation, frame);
+  computeFrame(function, frame);
   std::string epilogue = returnLabel(functionIndex);
   out << ".p2align 2\n.globl " << function.name << '\n';
   out << function.name << ":\n";
   emitAdjustStack(-frame.frameSize);
   if (frame.raOffset >= 0) {
     emitStoreWord(PhysReg::Ra, frame.raOffset);
-  }
-  for (auto [reg, offset] : frame.savedRegisters) {
-    emitStoreWord(reg, offset);
   }
   if (function.abi.returnKind == ReturnKind::Indirect) {
     saveIncomingArgument(frame, function.abi.hiddenReturn,
@@ -176,9 +149,6 @@ bool AssemblyEmitter::emitFunction(const MFunction &function,
     }
   }
   out << epilogue << ":\n";
-  for (auto [reg, offset] : frame.savedRegisters) {
-    emitLoadWord(reg, offset);
-  }
   if (frame.raOffset >= 0) {
     emitLoadWord(PhysReg::Ra, frame.raOffset);
   }
@@ -250,12 +220,12 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
     }
   } else if (op == MOpcode::Jump) {
     int target = instruction.operands[0].index;
-    out << "  tail " << blockLabel(functionIndex, target) << '\n';
+    out << "  j " << blockLabel(functionIndex, target) << '\n';
   } else if (op == MOpcode::Return) {
     if (function.abi.returnKind == ReturnKind::Scalar) {
       loadVReg(frame, instruction.operands[0].index, PhysReg::A0);
     }
-    out << "  tail " << returnLabel(functionIndex) << '\n';
+    out << "  j " << returnLabel(functionIndex) << '\n';
   } else if (op == MOpcode::Branch) {
     std::string label = ".Lrx_f" + std::to_string(functionIndex) + "_branch" +
                         std::to_string(branchCounter) + "_false";
@@ -265,9 +235,9 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
     int elseBlock = instruction.operands[2].index;
     loadVReg(frame, cond, PhysReg::T0);
     out << "  beq t0, zero, " << label << '\n';
-    out << "  tail " << blockLabel(functionIndex, thenBlock) << '\n';
+    out << "  j " << blockLabel(functionIndex, thenBlock) << '\n';
     out << "  " << label << ":\n";
-    out << "  tail " << blockLabel(functionIndex, elseBlock) << '\n';
+    out << "  j " << blockLabel(functionIndex, elseBlock) << '\n';
   } else if (op == MOpcode::Unreachable) {
     out << "  .word 0\n";
   } else {

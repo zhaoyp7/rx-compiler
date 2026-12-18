@@ -7,9 +7,7 @@
 namespace {
 
 const char* kUsage =
-    "usage: rxc --stage <parse|ast|semantic|ir|codegen> <source> [-o <output>] "
-    "[--regalloc <stack|linear>]\n"
-    "       --regalloc selects CodeGen register allocation (default: linear)";
+    "usage: rxc --stage <parse|ast|semantic|ir|codegen> <source> [-o <output>]";
 
 bool isKnownStage(const std::string& stage) {
     return stage == "parse" || stage == "ast" || stage == "semantic" ||
@@ -35,17 +33,6 @@ std::optional<Options> parseArgs(int argc, char** argv) {
             }
             options.output = argv[++i];
             options.hasOutput = true;
-        } else if (arg == "--regalloc") {
-            if (i + 1 >= argc) {
-                std::cerr << kUsage << "\n";
-                return std::nullopt;
-            }
-            options.regalloc = argv[++i];
-            if (options.regalloc != "stack" && options.regalloc != "linear") {
-                std::cerr << "unknown register allocation mode: "
-                          << options.regalloc << "\n" << kUsage << "\n";
-                return std::nullopt;
-            }
         } else if (arg.size() > 1 && arg[0] == '-') {
             std::cerr << "unknown option: " << arg << "\n" << kUsage << "\n";
             return std::nullopt;

@@ -838,7 +838,8 @@ entry:
 
 源代码对 main 的调用，包括递归调用，目标都是 `_rx_main`，其返回只恢复源调用者。
 IR 阶段由 Clang 将函数签名映射到 RV32IM 调用约定；当前 IR 保留按值聚合签名。
-自研后端已实现 ABI lowering、参数搬运、栈帧、聚合传递和基础寄存器分配，见第 14 节。
+自研后端的 ABI 描述和 MIR 已定义，见第 14 节；实际的参数搬运、栈帧、聚合传递展开
+和寄存器分配仍由后续阶段实现。
 
 ### 13.9 Box、Vec 与堆内存
 
@@ -924,8 +925,8 @@ clang-22 --target=riscv32-unknown-elf -march=rv32im -mabi=ilp32 \
   -O2 -fno-builtin -S runtime/runtime.c -o runtime/runtime.s
 ```
 
-I/O、分配和内存移动跨越外部 C ABI，自研后端保留这些接口，并按 ILP32 处理参数、
-返回值、寄存器保存和栈对齐；边界验收见第 14 节。
+I/O、分配和内存移动跨越外部 C ABI，后续自研后端必须保留这些接口，并满足 psABI 的
+参数、返回值、寄存器保存和栈对齐要求。
 
 按照[后端与堆分配契约](../rx-spec-zh/16-backend/16.00-backend.md)，有效分配计算适合
 usize，不需要额外的动态溢出检查；允许保留旧缓冲区，不要求实现 free 或递归析构。
@@ -959,8 +960,7 @@ make test FILTER=official:codegen:scalar-reference-operators STAGE=ir
 
 ### 13.13 当前简化与后端衔接
 
-当前 LLVM IR 不生成 phi，合流与可变变量使用显式内存槽；后端对标量 VReg 做基础
-寄存器分配，尚不提升这些源内存槽。Vec clone 仍逐元素处理，
+当前没有 phi 或寄存器分配，合流与可变变量依赖栈槽；Vec clone 仍逐元素处理，
 固定长度数组的 clone/eq 仍展开生成；派生 clone/eq 辅助函数即使没有调用也会生成。
 这些都是当前实现选择，后续优化必须保留值语义和求值顺序。
 
@@ -973,171 +973,194 @@ make test FILTER=official:codegen:scalar-reference-operators STAGE=ir
 按值聚合语义及 runtime ABI。机器级调用约定可以单独设计，但外部边界必须符合
 RV32IM/ILP32 psABI；不能直接把 LLVM 聚合值当成一个 32 位寄存器。
 
-## 14. 自研 RV32IM 后端
+## 14. 后端 MIR 与调用约定
 
-### 14.1 数据流与文件职责
+### 14.1 阶段边界与文件职责
 
-后端直接消费 `IrGenerator::buildModule()` 构建并校验的内存 LLVM Module：
+C3 已实现机器表示的数据结构、编号分配、指令属性查询、ABI 位置计算及调试输出。
+当前这些接口能够独立构造和检查 MIR，尚未接通 LLVM Module 到 MIR 的自动转换、
+栈帧布局、汇编输出和 CodeGen CLI。这里记录的参数搬运和聚合复制过程是后续 lowering
+必须遵守的约定，不能据此认定已经生成并运行了相应机器代码。
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/codegen/type.h` / `type.cpp` | LLVM 子集类型编号、类型驻留与字符串类型解析 |
+| `src/codegen/layout.h` / `layout.cpp` | 命名结构体字段、对象大小、对齐和字段偏移 |
+| `src/codegen/operand.h` / `operand.cpp` | 值引用、整数、bool、null 及带类型操作数解码 |
+| `src/codegen/abi.h` / `abi.cpp` | 物理寄存器、参数位置、返回方式、调用破坏表 |
+| `src/codegen/mir.h` / `mir.cpp` | MIR 数据结构、虚拟寄存器和对象编号、指令属性、调试打印 |
+
+后端继续消费内存 Module；只解析该表示中的类型和操作数字符串，不实现通用 LLVM
+文本解析器。`CgTypeId` 属于后端 LLVM 子集类型系统，与语义层的 Rx TypeId 分开。
+同一条后端流水线使用同一个 `CgTypeArena`，其生命周期覆盖所有使用这些编号的 MIR。
+
+### 14.2 函数、虚拟寄存器与栈对象
+
+MIR 采用 `MModule → MFunction → MBasicBlock → MInstruction` 的层次：
+
+- `MModule.functions` 保存有函数体的定义；外部声明通过签名和调用信息使用，不生成空机器函数。
+- `MFunction` 保存自身 ABI、显式参数入口绑定、隐藏返回指针、虚拟寄存器表、栈对象表和基本块。
+- `MBasicBlock` 保存调试标签和有序指令，块编号是其在当前函数 blocks 中的下标。
+- `MInstruction` 保存 opcode、最多一个标量 result、普通 operands 和仅供 Call 使用的 CallInfo。
+
+`VReg` 是函数内的标量值编号，0 为无效值，`vregs[0]` 固定保留占位。`createVReg()`
+只接受 `i1/i8/i32/ptr`；void、聚合或无效类型返回 0，不追加记录。不同函数各自从
+v1 开始编号；每条记录保存 CgTypeId 和原 IR 名字等调试信息，不提前绑定物理寄存器。
+
+`FrameIndex` 是函数内对象编号，从 0 开始，-1 为无效值。`addStackObject()` 保存
+size、align、kind 和调试名字，要求 align 非零且为 2 的幂；失败不追加对象。
+对象分为 Alloca、Spill、Aggregate，分别承载源内存、标量 spill 和聚合快照/副本。
+逻辑大小可以为零；对象记录暂不保存最终 sp 偏移。
+
+例如 `alloca i32` 对应一个 size=4、align=4 的 fi0，以及一个 ptr 类型的 v1：
 
 ```text
-Module → MirLowerer → MModule → allocateRegisters → computeFrame → AssemblyEmitter → .s
+v1 = FrameAddr fi0
 ```
 
-`generateAssembly(module, out, mode)` 组织类型驻留、类型解析、布局、lowering 和输出。
-`.ll` 仍由 `IrGenerator::generate()` 独立输出；CodeGen 不调用 Clang 生成程序汇编。
-只解码内存表示里已有的类型和操作数字符串，不实现通用 LLVM 文本解析器。
-后端的 `CgTypeId` 与语义层 Rx 类型编号分开，同一个 arena 覆盖整条后端流水线。
+源 i8 对象大小可以是 1，后续标量 spill 槽可统一使用 4 字节；两者不能混为同一个
+对象。聚合 SSA 值通过独立对象保存加载时的快照，后续改写源地址不得改变快照。
+向 vector 追加记录可能使引用失效，跨追加操作保存编号，使用时重新索引。
 
-| 文件（均位于 `src/codegen/`） | 职责 |
+### 14.3 操作数、指令形状与属性
+
+`MOperand` 通过 kind 区分以下四种用途，Immediate 只读 bits，其余只读 index：
+
+| kind | 含义 | 调试表示 |
+| --- | --- | --- |
+| VReg | 当前函数的虚拟寄存器 | v3 |
+| Immediate | 32 位无符号位模式 | 42、4294967295 |
+| FrameIndex | 当前函数的栈对象，在规定位置表示对象地址 | fi0 |
+| Block | 当前函数的基本块编号 | bb1 |
+
+LoadImm 将常量物化到 VReg；Copy 和普通运算使用标量 VReg。FrameAddr 取得对象地址，
+Load8/Load32 使用地址 VReg，Store8/Store32 的操作数顺序为“值、地址”。
+AggregateCopy 的操作数为“目标地址、源地址、字节数”，其中地址允许 ptr VReg 或
+FrameIndex。Branch 使用“条件 VReg、真块、假块”，Jump 使用目标块。
+Return 使用标量返回 VReg 或空操作数，Unreachable 为不可达终止指令。
+
+普通运算采用 32 位机器操作；窄位宽截断、扩展及完整 LLVM 指令选择留给后续转换。
+Load8 约定为零扩展字节读取；转换到 i1 时保留 LLVM 取最低位的语义。
+Copy、FrameAddr、AggregateCopy、Call、Return 可以作为伪操作保留到后续展开。
+
+指令属性统一由查询函数提供：
+
+| 指令类别 | 读内存 | 写内存 | 终止 | 隐式物理寄存器破坏 |
+| --- | --- | --- | --- | --- |
+| Load8 / Load32 | 是 | 否 | 否 | 无 |
+| Store8 / Store32 | 否 | 是 | 否 | 无 |
+| AggregateCopy | 是 | 是 | 否 | 保守采用 caller-saved 表 |
+| Call | 是 | 是 | 否 | caller-saved 表 |
+| Jump / Branch / Return / Unreachable | 否 | 否 | 是 | 无 |
+| LoadImm / Copy / FrameAddr / 标量运算 | 否 | 否 | 否 | 无 |
+
+`getDefs()` 返回非零 result；`getUses()` 收集普通 operands 及 Call 的显式实参中
+非零 VReg，按首次出现顺序去重。FrameIndex、块编号和立即数不进入 VReg 的 def/use。
+聚合对象写入由内存属性表达；将来若复用对象存储，需要另行分析对象生命周期。
+
+`hasSideEffects()` 当前对所有读写内存或终止的指令返回 true，保守保留 load；
+不在 C3 实现死代码删除。AggregateCopy 可能展开成 memmove 调用，因此提前保守标记
+调用破坏。具体展开后使用展开指令自身的属性。
+
+### 14.4 内部 ABI 与参数位置计算
+
+内部普通函数、方法和 derive 辅助函数统一采用以下私有约定，LLVM 签名仍保留原始
+按值类型，由后端处理机器级间接传递：
+
+| 内容 | 约定 |
 | --- | --- |
-| `type.h/.cpp` | LLVM 子集类型编号、驻留、类型字符串解析 |
-| `layout.h/.cpp` | 命名结构体、大小、对齐、数组步长和字段偏移 |
-| `operand.h/.cpp` | 值引用、整数、bool、null 和带类型操作数解码 |
-| `abi.h/.cpp` | 物理寄存器、参数位置、返回方式、调用破坏集合 |
-| `mir.h/.cpp` | 机器表示、编号、def/use、内存与控制流属性 |
-| `lower.h/.cpp` | 签名收集、函数预扫描、LLVM 子集指令选择、聚合复制与 ABI lowering |
-| `regalloc.h/.cpp` | CFG 活跃性、保守区间、线性扫描或全栈分配 |
-| `backend.h/.cpp` | 最终栈帧、参数搬运、保存恢复、RV32IM 文本输出 |
-
-CLI 支持 `--regalloc stack|linear`，默认 `linear`。该选项只选择 CodeGen 的位置分配，
-不改变前端 Module 构建和 IR 文本输出。原先的 MIR/分配调试打印函数及 dump 选项已移除；
-定位问题使用调试器、生成的汇编和独立开发检查，不向正式产物混入诊断。
-
-### 14.2 MIR 与值的存储
-
-层次为 `MModule → MFunction → MBasicBlock → MInstruction`。有函数体的定义进入
-MModule，外部声明通过签名用于调用。块编号是函数 blocks 的下标。
-
-`VReg` 表示一个 `i1/i8/i32/ptr` 标量值；0 无效，`vregs[0]` 保留占位。`FrameIndex`
-表示函数内栈对象，从 0 开始，-1 无效。对象记录大小、对齐、种类和来源名字，最终 sp
-偏移留给 `computeFrame()`。Alloca 承载源内存，Aggregate 承载快照、参数和返回副本；
-标量 spill 的最终槽位由分配结果另行安排。向 vector 追加记录时使用编号重新索引，
-避免跨追加持有失效引用。
-
-`MOperand` 区分 VReg、Immediate、FrameIndex、Block。LoadImm 物化常量，FrameAddr
-取得对象地址，Load8/Load32 从地址读取；Store8/Store32 使用“值、地址”顺序。
-Branch 使用“条件、真块、假块”，Jump 使用目标块。getDefs/getUses 统一提供标量数据流，
-立即数、块号和对象号不属于 VReg；Call 的显式实参也参与 uses。
-
-聚合的逻辑类型仍为数组、结构体或 Vec，但机器载体是指向独立对象的 ptr VReg。
-聚合 load 在指令发生处复制出快照，聚合 store 从快照复制；不能直接使用原对象地址，
-否则后续写源对象会改变已求出的值。聚合参数和返回各有独立对象，引用字段复制指针，
-Box/Vec 的深 clone 继续由前端已经生成的 IR 表达。
-
-### 14.3 指令选择与聚合复制
-
-`collectSignatures()` 先处理声明和定义，支持前向引用与互递归。`lowerFunction()`
-预先登记参数、指令结果、块编号和 alloca/聚合对象，再按源块顺序转换指令；这也允许
-引用尚未按文本顺序发出的值。
-
-- BINARY 按已有 IR 操作选择 RV32IM 算术、位运算、移位、乘除和取余，保留有符号/无符号区别。
-- ICMP 使用比较、异或和取反等组合得到 0/1；CAST 用掩码或移位保留截断、零扩展与符号扩展语义。
-- `i1/i8` 内存访问使用 `lbu/sb`，`i32/ptr` 使用 `lw/sw`。bool SSA 值和字节存储间的转换沿用 IR。
-- GEP 首个索引乘整个源类型大小；后续数组索引乘元素步长，结构体常量索引查字段偏移，并逐层更新类型。
-- 聚合复制在 lowering 中显式转换为 `memmove` Call，字节数来自布局；零大小复制不发调用。
-- Unreachable 输出 `.word 0`；正常路径不应执行到这里。
-
-AggregateCopy 的 MIR 属性仍保守记录内存读写和调用破坏；当前 lowering 发出的复制
-已经是普通 Call，汇编 emitter 不在分配之后临时引入未知调用。`memmove` 的标量返回
-可以丢弃，此时 Call.result 为 0；这与 void 调用或聚合返回的含义不同。
-
-### 14.4 内部 ABI、外部接口与入口捕获
-
-内部普通函数、方法和 derive 辅助函数使用同一私有聚合约定：
-
-| 内容 | 机器表示 |
-| --- | --- |
-| i1 / i8 / i32 / ptr 参数 | 一个 32 位参数位置；bool 为 0/1 |
-| 数组 / 结构体 / Vec 参数 | 独立值副本的地址，占一个位置 |
+| i1 / i8 / i32 / ptr 参数 | 每个占一个 32 位机器参数位置；bool 传递为 0/1 |
+| 数组 / 结构体 / Vec 参数 | 调用者准备独立值副本，传其地址，占一个位置 |
 | 前八个机器参数位置 | a0–a7 |
-| 后续机器参数位置 | 调用时 sp+0、sp+4、sp+8…… |
-| 标量返回 | a0 |
+| 其余位置 | 调用时 sp+0、sp+4、sp+8…… |
+| 标量返回 | a0；bool 为 0/1 |
 | void 返回 | 无返回值寄存器 |
-| 聚合返回 | 调用者准备对象，地址占隐藏的第一个参数位置 |
+| 聚合返回 | 调用者提供独立返回对象，地址作为隐藏的第一个参数 |
 
-`computeFunctionABI()` 计算显式参数位置、hiddenReturn、returnKind、stackArgBytes。
-隐藏返回指针在 a0 时，显式参数从 a1 开始；例如八个显式参数的最后一个落在 sp+0。
-LLVM 函数签名保留按值聚合，后端单独实现机器级间接传递。
+`classifyABIType()` 区分 Void、Scalar、Aggregate 和 Invalid；void 只允许出现在
+返回位置。`computeFunctionABI()` 根据签名填写返回方式、显式参数位置和栈参数
+字节数，先在局部构造结果，全部成功后赋给 out，失败不改动 out。
 
-`MParameter.incoming` 是入口机器字，聚合参数的 incoming 为 ptr，并通过 localObject
-绑定 callee 自己的副本。序言先保存全部标量/指针入参和隐藏返回指针，之后才执行入口
-聚合复制，避免 memmove 破坏未捕获的 a 寄存器。栈入参按
-`frame.frameSize + argument.stackOffset` 从新 sp 读取。
+位置计数 nextWord 从 0 开始；聚合返回先为隐藏指针占一个位置，再依序处理显式参数。
+聚合参数保留原类型并设置 indirect=true，不按聚合字节数展开参数位置。
+栈参数区原始大小为 `max(nextWord - 8, 0) * 4`，暂不向 16 对齐；最终固定栈帧
+统一处理最大出参区、保存区、局部对象、spill 和对齐。
 
-Call 只在 `call.arguments` 保存显式实参；隐藏返回对象由 resultObject 指定，不重复
-加入实参数组。聚合返回先复制到保存的隐藏地址，再走统一尾声。标量返回先把值放入
-a0，之后恢复被调者保存的寄存器。
+例如，九个普通标量参数的最后一个在调用时 sp+0；如果返回聚合且有八个显式参数，
+隐藏返回指针在 a0，前七个显式参数在 a1–a7，第八个在调用时 sp+0。
+`FunctionABI.arguments` 只包含显式参数，隐藏位置单独保存在 hiddenReturn 中。
 
-外部 `get_i32/print_i32/println_i32/__rx_alloc/memmove` 使用现有标量/指针 ILP32
-接口，不把私有聚合规则用于任意 C 聚合 ABI。外部聚合签名会被拒绝；当前也不推导
-任意外部 C 窄整数签名的扩展规则。机器 main 由 Module 里已有的 wrapper 生成一次，
-源 main 的调用继续指向 `_rx_main`。
+### 14.5 调用信息、入口绑定与聚合值语义
 
-### 14.5 活跃性与基础线性扫描
+Call 的 callee 使用不带 `@` 的符号名，显式实参只存放在 `call.arguments`，不重复
+放入普通 operands。每个实参与 `call.abi.arguments` 的原类型和机器位置对应。
 
-`analyzeLiveness()` 按块末尾终止指令取得 CFG 后继，计算块内 use/def，然后迭代：
+| 调用返回方式 | MInstruction.result | CallInfo.resultObject |
+| --- | --- | --- |
+| Void | 0 | -1 |
+| Scalar | 新建标量 VReg | -1 |
+| Indirect | 0 | 调用者独立返回对象的 FrameIndex |
 
-```text
-liveOut[B] = union(liveIn[S])，S 为 B 的后继
-liveIn[B]  = use[B] union (liveOut[B] - def[B])
+标量实参使用 VReg，聚合实参使用准备好的副本 FrameIndex。隐藏返回指针不加入显式
+实参数组；后续展开调用时，从 resultObject 取得地址，放入 ABI 指定的位置。
+返回对象与仍然存活的参数副本分开，避免复制和返回过程破坏可观察的值。
+
+被调函数通过 `MParameter.incoming` 记录入口接收到的机器字：标量使用原类型 VReg，
+聚合使用 ptr VReg，并通过 localObject 指定自己的参数值存储。后续入口处理需要把
+聚合副本复制到此对象，维持按值语义；这类字节复制不自动触发 Box/Vec 的深 clone，
+深 clone 已由前端生成对应 IR。
+
+聚合返回函数的 `MFunction.hiddenReturn` 是 ptr VReg。它和所有 incoming VReg 都是
+函数入口定义，由入口参数接收逻辑赋值，不能要求存在普通指令定义；后续活跃性分析
+需要识别这些入口定义。隐藏指针必须能跨调用保存，不能一直依赖 a0 的内容。
+
+返回聚合时先生成 AggregateCopy，将返回快照复制到 hiddenReturn 指向的对象，再
+生成空操作数 Return。隐藏指针作为复制指令的显式地址操作数，参与 getUses 查询。
+
+### 14.6 外部接口与寄存器保存
+
+外部 I/O、`__rx_alloc`、`memmove` 等沿用当前标量/指针 ILP32 接口，机器 main 仍由
+Module 已有 wrapper 产生。内部聚合约定不用于任意 C 聚合 ABI；当 isExternal=true
+时，`computeFunctionABI()` 拒绝聚合参数或返回值。当前接口也不推导任意外部 C 窄
+整数签名的符号扩展规则。
+
+- caller-saved 表固定包含 ra、a0–a7、t0–t6，共 16 个，供 Call 和 AggregateCopy 的 getClobbers 查询使用。
+- 跨调用存活的值不能假定保存在上述寄存器中；ra 必须按函数实际调用情况保护。
+- 使用 s0–s11 时由被调者保存并恢复；sp 需恢复，栈按 16 字节对齐。
+- callee 栈参数偏移以调用时、也就是被调函数入口时的 sp 为基准；分配固定栈帧后需补偿帧大小。
+- gp/tp 不作为普通可分配寄存器，zero 不可写；后续为 spill、地址和长指令展开预留 scratch。
+- PhysReg 按 x0–x31 编号；S0 同时是 fp 的别名，不另外分配一个物理寄存器编号。
+
+这些规则已写定并由 ABI/MIR 描述，实际寄存器搬运、序言/尾声和保存恢复在后续汇编
+生成阶段实现。
+
+### 14.7 调试输出与验证边界
+
+`opcodeName()` 提供可读指令名字；`printOperand()` 打印 vN、fiN、bbN 或无符号十进制
+位模式；`printFunction()` 打印签名、参数位置和入口绑定、栈对象、虚拟值、块、指令、
+def/use、内存属性、终止属性及 clobbers。构建中的参数绑定或 ABI 信息不完整时打印
+缺失提示，不通过越界读取尝试补齐信息。
+
+这些是长期保留的 MIR 调试接口，输出到调用者提供的 ostream，不自动写 stdout，
+不充当最终汇编 emitter。调试信息应写 stderr 或独立文件，不能混入 `.ll` / `.s`。
+
+C3 的独立检查已覆盖 ABI 的寄存器/栈参数边界、聚合隐藏参数和失败结果保留，以及
+MIR 的编号分配、def/use、指令属性和调试文本。旧 IR 测试只验证既有前端/IR 路径，
+不能替代这些新接口检查；实际 LLVM → MIR 转换和自研汇编执行在后续阶段验证。
+
+### 14.8 C3 验收记录
+
+C3 接口审查已分别通过 498 项 ABI 检查、326 项 MIR 核心检查和 81 项调试输出检查，
+并通过项目构建与独立严格编译检查。这些独立检查直接调用新接口，使用手工构造的
+签名和 MIR，不表示 LLVM → MIR 的自动转换已经完成。
+
+2026-11-14 收尾时执行全量旧功能回归，显式清空 FILTER：
+
+```bash
+make test STAGE=ir FILTER=
 ```
 
-迭代至不动点，循环回边参与计算。`buildLiveIntervals()` 为指令和块边界编号，结合
-定义、使用、live-in/live-out 构造一个保守闭区间；全部 incoming 和 hiddenReturn
-从位置 0 开始，包括未使用参数。只有定义没有使用的值也保留定义点，避免其写入
-覆盖同一位置上的活跃值。区间按 start、VReg 排序，下标不再等于 VReg 编号。
-
-分配池固定为 s0–s11，当前不使用帧指针。a0–a7 留给参数/返回，t 寄存器留给展开，
-ra/sp/gp/tp/zero 不参与分配，因此活跃值跨外部调用由被调者保存规则保护。
-
-线性扫描只在 `old.end < current.start` 时释放寄存器。无空闲寄存器时，比较当前区间
-和 active 中最晚结束的区间；需要替换时，将被替换值的整个区间标记为 spill，随后
-才统一生成汇编，不插入区间中途迁移。过期区间保留其最终位置映射，供 emitter 查询。
-最终扫描映射得到 usedCalleeSaved，不能只统计扫描结束时仍在 active 中的值。
-
-Stack 模式把全部 VReg 留为 spill；LinearScan 模式把未分配值留为 spill。
-当前没有区间拆分、spill 槽复用、caller-saved 分配、复制合并和按循环热度加权。
-
-### 14.6 栈帧、保存恢复与大偏移
-
-`computeFrame()` 在分配结束后统一安排固定栈帧，从新 sp 向高地址依次为：
-
-1. 所有调用需要的最大栈出参区，后续 Call 重用该区域。
-2. 按各自对齐放置的 alloca/聚合对象。
-3. 未分配 VReg 的 4 字节 spill 槽。
-4. 实际使用的 s0–s11 保存区。
-5. 函数含调用破坏时的 ra 保存槽，最后将完整 frameSize 向 16 字节对齐。
-
-序言降低 sp，保存 ra 和旧 s 寄存器，再捕获入口参数。统一尾声先恢复 s 和 ra，再
-释放完整栈帧并 ret。叶函数无需保存 ra；S0 是普通被保存寄存器，不另作帧指针。
-
-`loadVReg/storeVReg` 根据位置映射执行寄存器 mv 或 spill 的 lw/sw。通用运算通过
-t0/t1 取得输入和保存结果。栈访问、对象取址和调整 sp 若超出 12 位有符号立即数，
-使用 `li t6, offset` 加地址运算展开；t6 不与活跃值共享位置。
-
-### 14.7 远控制流与真实编码
-
-条件分支先用短 `beq` 跳过真路径的跳转展开，再分别跳向真/假基本块。跨块 Jump、
-条件分支的两条目标转移和 Return 到统一尾声都使用 `tail label`：它保留 ra，远距离
-可用 t1 展开为 `auipc/jalr zero`，近距离可由工具链放松为短跳转。分配器不使用 t1，
-这些终止位置也没有尚未保存的 scratch 值。这里的 tail 是跳转编码方式，源码尾递归
-优化尚未实现。
-
-C10 用合法大函数复现了原 `j` 超出约 ±1 MiB 的问题。Clang 可以把越界跳转保留为
-重定位并成功生成 `.o`，因此不能把“汇编退出 0”当成最终距离正确。开发检查同时
-解析 ELF 符号/重定位，验证同一 text 节内的 BRANCH/JAL/CALL_PLT 位移范围，并让
-REIMU 完成实际链接与运行。外部符号最终地址不由这个本地重定位检查推断。
-
-### 14.8 验收证据与后续范围
-
-2026-11-20 的 CodeGen 两种模式各通过 230 个源码 / 294 次运行，IR 同样通过；
-语义回归 360 个用例通过，460 份程序汇编通过 Clang 和本地控制流距离检查。
-另验证了超过 1 MiB 的前向/后向转移、早返回、13 个标量参数、全部 s 寄存器保留、
-sp 恢复/对齐，以及大帧与递归的实际栈峰值。检查保持 256 MiB 内存、1 MiB 栈限制。
-
-完整命令、日志、栈峰值及限制见 [PHASE3 的实际验收记录](PHASE3.md#4-c10-实际验收记录2026-11-20)。
-逐用例的动态访存、cycles 和静态帧数据保存在 [codegen-baseline.json](codegen-baseline.json)。
-静态帧总和不是动态栈峰值；测试插桩的 profile 不作为性能基线。
-
-基础寄存器分配已完成，常量传播、死代码消除、函数内联、源码尾递归优化和常量
-除法/模优化仍属下一阶段。优化不得破坏聚合快照、求值顺序、既有布局和外部 ABI。
+实际结果为 **230 passed、294 runtime checks passed**，用时 **350.59 秒**。
+本机日志目录为 `target/tests/run-opg7lnb9/`。此次回归由 Clang 编译 `.ll` 后交给
+REIMU 运行，确认新增 C3 模块后旧 IR 路径没有回归；自研 CodeGen 执行验收留到 C4
+及后续阶段。C3 的接口、设计文档和旧功能回归收尾已完成。
