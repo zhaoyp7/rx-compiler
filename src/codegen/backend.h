@@ -1,6 +1,7 @@
 #pragma once
 
 #include "codegen/mir.h"
+#include "codegen/regalloc.h"
 
 namespace rx::ir {
 class Module;
@@ -8,21 +9,29 @@ class Module;
 
 namespace rx::codegen {
 
+struct SavedRegister {
+  PhysReg reg = PhysReg::Invalid;
+  int offset = 0;
+};
 struct FrameLayout {
   std::vector<int> objectOffsets;
   std::vector<int> spillOffsets;
+  std::vector<SavedRegister> savedRegisters;
   int outgoingBytes = 0;
   int raOffset = -1;
   int frameSize = 0;
 };
 
-void computeFrame(const MFunction &function, FrameLayout &out);
-bool generateAssembly(const ir::Module &module, std::ostream &out);
+void computeFrame(const MFunction &function,
+                  const RegisterAllocation &allocation, FrameLayout &out);
+bool generateAssembly(const ir::Module &module, std::ostream &out,
+                      AllocationMode mode = AllocationMode::LinearScan);
 int alignTo(int value, int align);
 
 class AssemblyEmitter {
 public:
-  explicit AssemblyEmitter(std::ostream &out);
+  explicit AssemblyEmitter(std::ostream &out,
+                           AllocationMode mode = AllocationMode::LinearScan);
   bool emit(const MModule &module);
 
 private:
@@ -40,6 +49,8 @@ private:
   std::string blockLabel(int funcIdx, int blockIdx) const;
   std::string returnLabel(int funcIdx) const;
 
+  AllocationMode mode;
+  RegisterAllocation allocation;
   int branchCounter = 0;
   std::ostream &out;
 };

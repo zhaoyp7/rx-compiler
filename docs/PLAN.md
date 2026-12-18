@@ -4,56 +4,38 @@
 > 把开学第一周记为 W1；如果现在已经到第 N 周，压缩前面部分。语义分析是地基，可以压缩打磨，不能压缩正确性。
 > 实现语言：Modern C++（已实测可用的工具链见第 4 节）。
 > 语言规范已发布：https://acmclasscourse-2025.github.io/rx-compiler-specification/
-> 官方 ANTLR g4 待代码验证后发布，`grammar/` 可能更新；同步流程见第 4 节。
+> 当前进度以第 0 节和实际验收记录为准；后续周次保留课程原排期含义。
 
 ---
 
-## 0. 进度追踪
+## 0. 进度追踪（2026-11-20）
 
-### 阶段零：环境与骨架
-- [ ] 备份 `config.mk` 为 `config.reference.mk`
-- [ ] 下载 ANTLR jar 到 `tools/`
-- [ ] 写好 `scripts/gen_parser.sh`（改名生成 RxLexer/RxParser）
-- [ ] 写好 `CMakeLists.txt`，产出 `build/rxc`
-- [ ] 写好 `src/main.cpp` CLI 骨架（`--stage` / `-o`）
-- [ ] 改好 `config.mk`，跑通 `make test FILTER=official:semantic:entry STAGE=semantic` 的调用链
+当前已完成前端、IR、自研 CodeGen 和基础线性扫描。下表是本次实际验证，后面的周次仍作为原课程排期参考。
 
-### 阶段一：AST + 语义（W1-W4）
-- [ ] 解析全部 semantic 用例源码无语法错误
-- [ ] AST 节点定义完成
-- [ ] `--dump-ast` 可用
-- [ ] A 组语义用例绿（基础）
-- [ ] B 组语义用例绿（结构体/容器）
-- [ ] C 组语义用例绿（引用与可变性）
-- [ ] D 组语义用例绿（递归/派生/impl）
-- [ ] E 组语义用例绿（错误检查）
-- [ ] F 组语义用例绿（综合）
-- [ ] `make test FILTER=official:semantic STAGE=semantic` 全绿
-- [ ] Code Review 材料（`docs/DESIGN.md`）
+| 阶段 | 当前实现与验证 |
+| --- | --- |
+| 环境与骨架 | C++17 / ANTLR / CMake，CLI、runtime 和 REIMU 已接通 |
+| AST + 语义 | AST 构建与输出已实现；本次官方 236、自定义 124 个语义用例通过 |
+| IR | 内存 Module 与 LLVM 文本输出分离；230 个源码 / 294 次运行通过 |
+| CodeGen | 类型、布局、ABI、指令选择、聚合快照、GEP、调用和汇编输出完成 |
+| 基础寄存器分配 | CFG 活跃性 + 保守区间 + s0–s11 线性扫描；保留全栈模式 |
+| CodeGen 验收 | 两种模式各 230 个源码 / 294 次运行通过；460 份汇编通过 Clang 及本地控制流距离检查 |
+| 边界验收 | 大帧、超过 1 MiB 的远控制流、递归栈峰值、外部 ABI 通过，维持 1 MiB 栈限制 |
+| Optimize | 基础寄存器分配已完成；其余优化尚未实现，本次未运行 optimization 性能集 |
 
-### 阶段二：IR（W5-W8）
-- [ ] 安装 `clang-22`
-- [ ] IR 生成器骨架（函数/基本块/终止指令/入口 wrapper）
-- [ ] 表达式、控制流、函数调用
-- [ ] 结构体、数组、引用、Box、Vec、derive
-- [ ] `make test STAGE=ir` 全绿
+实际命令、日志、边界与限制见 [PHASE3 验收记录](PHASE3.md#4-c10-实际验收记录2026-11-20)。
+性能数据保存于 [codegen-baseline.json](codegen-baseline.json)：相同的 294 次运行中，
+linear 相比 stack 的动态访存指令减少 67.71%，cycles 减少 65.18%。
 
-### 阶段三：CodeGen（W9-W12）
-- [ ] 编译 REIMU
-- [ ] MIR 定义 + 指令选择 + 栈帧
-- [ ] 调用约定（外部边界 ILP32）与全局数据
-- [ ] Box/Vec/derive 运行时汇编
-- [ ] 寄存器分配（线性扫描）
-- [ ] `make test STAGE=codegen` 全绿
+阶段四待办：
 
-### 阶段四：Optimize（W13-W16）
-- [ ] 常量传播 + 分支折叠
-- [ ] 死代码消除
-- [ ] 函数内联
-- [ ] 尾递归优化
-- [ ] 除法/模魔术数优化
-- [ ] 寄存器分配调优
-- [ ] 全量回归 + 排名冲刺
+- [ ] 建立 official:optimization 正确性与 cycles 基线。
+- [ ] 常量传播与分支折叠。
+- [ ] 死代码消除。
+- [ ] 函数内联。
+- [ ] 源码尾递归优化。
+- [ ] 常量除法/模优化。
+- [ ] 按热点决定是否调优寄存器分配，再做全量回归。
 
 ---
 
@@ -70,7 +52,7 @@
 ```
 .rx → ANTLR Lexer/Parser → 语法树 → 你自己建 AST → 语义分析 → ①LLVM IR(.ll) → clang → .s
                                                               └→ ②自研 MIR → RV32IM 汇编(.s) → REIMU
-① 第 8 周 IR 验收   ② 第 12 周 CodeGen 验收；优化在 ② 的 MIR 上做，第 16 周验收
+① 第 8 周 IR 验收   ② 第 12 周 CodeGen 验收；后续优化按变换需要选择 IR/MIR 层，第 16 周验收
 ```
 
 ---
@@ -94,13 +76,13 @@
 - **规范列为 UB、测试不会出现的**（因此不用实现）：所有权/借用/lifetime 有效性错误、移动后使用、函数作为值、跨类型 `==`、对二进制/一元/借用运算做 expected type 传播、省略 `Box::new`/`Vec::new` 的具体类型实参、零大小数据（空结构体、零长数组、零大小字段/绑定/参数）、文档注释等。
 - **仍然必须检查**：名字、类型、place 可变性（**包括不可达代码中**）；保护名（`u32/isize/usize/bool/Box/Vec/Copy/Clone/PartialEq/Eq` 不能作 struct 名；`get_i32/print_i32/println_i32` 不能作局部绑定）；局部名与可见非限定常量冲突也是 UB。
 - **语言范围**：无用户 trait、枚举、模式匹配、非 unit 元组、类型参数/泛型、模块、宏、unsafe；`Box`/`Vec` 为内建；derive 只有 `Copy/Clone/PartialEq/Eq`；无整数溢出检查；常量求值仅限受限上下文。
-- **IR 硬要求**：必须用 LLVM IR 作为中间表示并能输出文本 `.ll`；最终汇编必须由自研后端生成，不能调用 LLVM/Clang 代替（Clang 只能用于前端验证）。
+- **IR 硬要求**：必须用 LLVM IR 作为中间表示并能输出文本 `.ll`；最终汇编必须由自研后端生成，Clang 用于独立 IR/汇编验证和开发环境的 C runtime 编译。
 - **入口**：导出 C ABI 的机器符号 `main`，内部调用源 `main` 后返回 0；推荐 wrapper + 内部 mangled 符号（源 `main` 的递归调用走内部符号）。
 - **运行时**：I/O 内建 `get_i32/print_i32/println_i32`；堆分配 `void* __rx_alloc(u32 size, u32 align)`；**不要求释放，允许泄漏**；`bool` 1 字节、引用 4 字节、结构体字段按声明顺序等参考布局见 `backend.html`。
 - **调用约定**：内部约定自由；仅机器 `main`、课程 C runtime、REIMU libc 边界必须遵守 ILP32 psABI，栈 16 字节对齐。
 - **汇编**：GNU 风格文本汇编，必须同时被 Clang 集成汇编器和 REIMU 接受。
 - **优化**：规范明确“No specific optimization is mandatory”；课程 `requirement.md` 另列六项必做，按课程要求执行。
-- **g4 状态**：官方 g4 待发布，`grammar/` 可能更新；每次同步后重跑生成脚本与解析回归。
+- **文法同步**：修改 `grammar/` 后重跑生成脚本与解析回归，保持已提交的生成文件同步。
 
 ---
 
@@ -118,42 +100,21 @@
 
 ---
 
-## 4. W1 前半：项目骨架（工具链已实测）
+## 4. 构建与项目骨架
 
-系统已有 ANTLR C++ runtime 4.13.1：头文件 `/usr/include/antlr4-runtime`、静态库 `/usr/lib/libantlr4-runtime.a`。
-已验证：ANTLR 4.13.2 工具 + 4.13.1 runtime 可正常工作，官方 semantic/codegen/optimization 全部 309 个用例源码可被解析。
+源码和生成的 ANTLR 文件已纳入版本管理。普通构建直接使用现有生成文件，不要求评测环境临时下载生成器。
 
-```sh
-cp config.mk config.reference.mk          # 保留 rustc 参考配置
-mkdir -p tools build src/generated
-# 若 /tmp/opencode/antlr/antlr-4.13.2-complete.jar 还在，直接拷；否则：
-curl -fsSL -o tools/antlr-4.13.2-complete.jar https://www.antlr.org/download/antlr-4.13.2-complete.jar
-
-# scripts/gen_parser.sh 做这件事：改名生成，避免与 antlr4::Lexer/Parser 冲突
-sed 's/^lexer grammar Lexer;/lexer grammar RxLexer;/' grammar/Lexer.g4 > /tmp/RxLexer.g4
-sed 's/^parser grammar Parser;/parser grammar RxParser;/; s/tokenVocab=Lexer;/tokenVocab=RxLexer;/' grammar/Parser.g4 > /tmp/RxParser.g4
-java -jar tools/antlr-4.13.2-complete.jar -Dlanguage=Cpp -visitor -no-listener \
-  -o src/generated /tmp/RxLexer.g4 /tmp/RxParser.g4
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j8
 ```
 
-**官方 g4 发布后的同步流程**：`git diff grammar/` 看变化 → 重跑 `gen_parser.sh` → 重跑解析回归（236 个 semantic 源码零语法错误）→ 若文法有新增产生式，补 AST 节点后再继续。
-
-**要写的东西（按顺序）：**
-
-1. `CMakeLists.txt`：编译 `src/**/*.cpp` + `src/generated/*.cpp`，链接 `antlr4-runtime`，产物 `build/rxc`。
-2. `src/main.cpp`：CLI 契约固定为 `rxc --stage semantic|ast|ir|codegen <source> [-o <output>]`；`--stage ast` 打印 AST。语法错误（自定义 `BaseErrorListener` 计数）或语义错误 → **exit 1**，成功 → 0。
-3. `.gitignore`：加 `build/`、`src/generated/`、`tools/*.jar`、`target/`。
-4. `config.mk` 改成（`BUILD` 负责构建你的编译器并留下空的 `{runtime}`；IR/CodeGen 阶段再考虑编译课程 C runtime 到 `{runtime}`）：
-```make
-BUILD = cmake --build build -j32 >/dev/null && : > {runtime}
-SEMANTIC = ./build/rxc --stage semantic {source}
-IR = ./build/rxc --stage ir {source} -o {output}
-CODEGEN = ./build/rxc --stage codegen {source} -o {output}
-RUN = xmake run -P vendor/REIMU reimu --memory=256M --stack=1M -f {output},{runtime} -o {stdout} -p {profile} 1>&2
-```
-5. 自测：先写个恒返回 1 的 `--stage semantic` 桩，跑 `make test FILTER=official:semantic:entry STAGE=semantic`，确认脚手架能调用你。
-
-git 习惯：`main` 永远可编译；每个阶段开 `stage-ast` / `stage-ir` / … 分支；验收前打 tag。
+- CLI：`rxc --stage ast|semantic|ir|codegen <source> [-o <output>] [--regalloc stack|linear]`。
+- `--stage ast` 输出 AST；语法或语义错误退出 1，成功退出 0。
+- `config.mk` 的 BUILD 使用较低并行度，并复制已提交的 `runtime/runtime.s`，避免评测构建依赖 Clang。
+- `CODEGEN` 调用自研后端，默认 linear；IR runner 单独调用 Clang 验证 `.ll`。
+- 修改 `grammar/` 后才运行 `scripts/gen_parser.sh`，同步提交 `src/generated/` 并验证解析/语义行为。
+- 不把临时计划、构建产物和测试日志加入提交；不为清理临时计划改动 `.gitignore`。
 
 ---
 
@@ -163,7 +124,7 @@ git 习惯：`main` 永远可编译；每个阶段开 `stage-ast` / `stage-ir` /
 
 | 周 | 读 | 写 | 验收命令 |
 |---|---|---|---|
-| W1 | Rx 规范（先读 `undefined-behavior`/`grammar`）、g4、test.py | 解析跑通；AST 节点定义；`RxParserBaseVisitor` → AST；丢弃 `use`/lifetime；`--dump-ast` | 能解析 semantic 全部源码无语法错误 |
+| W1 | Rx 规范（先读 `undefined-behavior`/`grammar`）、g4、test.py | 解析跑通；AST 节点定义；`RxParserBaseVisitor` → AST；丢弃 `use`/lifetime；`--stage ast` | 能解析 semantic 全部源码无语法错误 |
 | W2 | 规范 `names`/`const_eval`；`entry`、`names-and-shadowing`、`namespace-errors` 用例 | 全局符号表、作用域链、名字解析、重复定义、受限常量求值、保护名 | `make test FILTER=official:semantic:entry,official:semantic:names-and-shadowing,official:semantic:namespace-errors,official:semantic:constant-errors STAGE=semantic` |
 | W3 | `integer-arithmetic`、`casts-and-literals`、`boolean-and-short-circuit`、`loops-and-jumps`、`structs-and-fields`、`methods-and-self` 用例 | 类型系统、运算符检查、if/loop/break/continue、never 类型、结构体字段、方法解析 | A 组 + B 组（见下） |
 | W4 | 剩余所有 semantic 用例；规范 `heap`/`builtin-traits`/`references` | 引用与 place 可变性、Copy 分类、Box/Vec/derive/impl/递归布局；补齐边界 | `make test FILTER=official:semantic STAGE=semantic` 全绿，准备 Review |
@@ -207,73 +168,91 @@ official:semantic:comprehensive-*
 
 ---
 
-## 6. W5-W8：IR（输出 LLVM IR 文本）
+## 6. W5-W8：IR（已实现）
 
-**策略**：语义分析后给 AST 每个表达式挂上类型和符号引用，然后直接发 `.ll` 文本。**不要**先造 SSA，全部变量用 `alloca`+`load/store`，靠正确性过关。
+语义层通过旁表提供类型、绑定和布局，`IrGenerator::buildModule()` 构建内存 LLVM Module，
+`generate()` 保留文本 `.ll` 输出。源变量和合流结果使用 alloca/load/store，临时值使用
+SSA 名字，当前不生成 phi。基本块的最后一条必须是终止指令。
 
-| 周 | 写 | 验收 |
-|---|---|---|
-| W5 | 装 `clang-22`；IR 文本生成器骨架：target triple/datalayout、函数、基本块、终止指令、机器 `main` wrapper | 手写/生成一个 hello `.ll`，clang 编译后 REIMU 跑通 |
-| W6 | 表达式、控制流（if/while/loop/break/continue）、函数调用、I/O 内建 | `make test STAGE=ir FILTER=official:codegen:integer-arithmetic` |
-| W7 | 结构体、数组、引用（指针表示）、Box（`__rx_alloc`）、Vec 运行时、derive 的 clone/eq | `official:codegen:arrays,structs-and-fields,vec-operations` |
-| W8 | 边界补齐、全量回归 | `make test STAGE=ir` 全绿 |
+- 源 main 是 `_rx_main`；Module 只生成一个机器 `main` wrapper，返回 0。
+- RV32IM/ILP32 的 triple、data layout、整数符号与 bool 转换保留在 IR 中。
+- Box 的值是 `ptr`；Vec 固定为 `{ptr, i32, i32}`，大小 12、对齐 4。
+- Box/Vec 操作、clone/eq 和聚合值语义已降成普通 IR；CodeGen 复用这些指令和布局。
+- 外部 I/O、`__rx_alloc` 和 `memmove` 使用现有 runtime 接口，不要求释放堆内存。
+- IR runner 用 Clang 接受生成的 `.ll`，再由 REIMU 执行并逐字节核对 stdout。
 
-**关键约定：**
-- **入口**：生成机器符号 `main`（C ABI），内部调用 mangled 的源 `main` 后返回 0；源 `main` 的递归调用走内部符号。
-- **IR 必须合法**：target triple / data layout 与 RV32IM/ILP32 一致；用 `clang-22 -S -x ir ... -O0` 自检。
-- **运行时二选一**：直接 `declare` REIMU libc 的 `printf`/`scanf`/`malloc`，或把规范附带的参考 C runtime（`get_i32/print_i32/println_i32/__rx_alloc`）编译进 `{runtime}`；**不需要 free，允许泄漏**。
-- 字面量字符串放 `private constant [N x i8]`；`%d\n` 之类格式串需要正确转义 `\00`。
-- Box：`{ptr}`，new = `__rx_alloc` + store，`*b` = load/store。
-- Vec：layout 自定（建议 `{ptr, i32 len, i32 cap}`），把 `new/len/is_empty/push/remove/index/clone/eq` 写成手写 IR 运行时前置模块；**这套 layout 到 CodeGen 阶段用汇编再实现一遍**，语义保持一致。
-- 所有基本块必须有终止指令；`alloca` 建议集中放入口块。
-- 调试手法：把生成的 `.ll` 单独跑 `clang-22 -S ...` 看报错；再用参考 rustc 配置生成参考 `.ll` 对照（`config.reference.mk` 单独放一个 worktree/branch 跑）。
-- `clang-22` 安装：LLVM apt 源（apt.llvm.org）或官方 release，确保 `clang-22` 在 PATH 上。
+```bash
+make test STAGE=ir FILTER=
+```
+
+本次通过 230 个源码 / 294 次运行。实现细节见 [DESIGN §13](DESIGN.md#13-llvm-ir-设计)。
 
 ---
 
-## 7. W9-W12：CodeGen（自研 RV32IM 后端）
+## 7. W9-W12：CodeGen（已实现并完成本次边界验收）
 
-**策略**：引入自己的中端 IR（MIR）：函数 → 基本块 → 三地址指令（虚拟寄存器 + 栈槽）。先做“全部 spill 到栈”的朴素版本保证正确，再上寄存器分配。
+实际路径为同一份内存 LLVM Module → MIR → 位置分配 → 栈帧 → RV32IM 汇编。
+后端不调用 LLVM/Clang 代替指令选择、参数传递、寄存器分配或汇编输出。
 
-| 周 | 写 | 验收 |
-|---|---|---|
-| W9 | MIR 定义；AST/HIR → MIR；指令选择（RV32IM 表）；栈帧/序言/尾声；机器 `main` wrapper | `make test STAGE=codegen FILTER=official:codegen:integer-arithmetic,loops-and-jumps` |
-| W10 | 外部边界调用约定（ILP32）、全局数据、字符串、I/O 内建 | `official:codegen:calls-recursion-and-abi,builtin-io` |
-| W11 | Box/Vec/derive 运行时汇编（`__rx_alloc`/内存拷贝，无需 free）；数组与结构体 | `official:codegen:arrays,structs-and-fields,vec-operations` |
-| W12 | 寄存器分配（线性扫描）、边界修复、全量回归 | `make test STAGE=codegen` 全绿 |
+| 步骤 | 当前能力 |
+| --- | --- |
+| C0–C3 | Module 衔接、类型/布局/操作数、ABI 与 MIR |
+| C4–C6 | 全栈汇编、算术/比较/转换/控制流、寄存器及栈参数、调用与递归 |
+| C7–C8 | GEP、聚合快照与间接传参/返回、既有 Box/Vec/clone/eq 的组合回归 |
+| C9 | CFG 活跃性、保守闭区间、线性扫描与全栈模式、保存恢复和 spill |
+| C10 | 大偏移、远控制流、真实编码检查、栈峰值、外部 ABI、全量回归与数据留档 |
 
-**关键细节：**
-- REIMU 没有子模块编译，先构建：`xmake f -y -P vendor/REIMU -m release -o target/reimu && xmake -y -P vendor/REIMU`。
-- **内部调用约定自由**；只有机器 `main`、课程 C runtime、REIMU libc 边界必须遵守 psABI（a0-a7 传参、a0 返回、s0-s11 保留、栈 16 字节对齐）。
-- 有符号/无符号运算在语义阶段已确定，选择 `div/divu/rem/remu`、`slt/sltu`、`srl/sra` 不要混。
-- 分支用 `beq/bne/blt/bge/bltu/bgeu` + `j/jal/jalr`；比较结果用 `slt + xori`。
-- 全局：`.globl main`、`.section .data/.rodata/.bss`、`.align`；地址用 `lui/addi` 或 `auipc/addi`。
-- **汇编兼容性**：输出的 GNU 风格文本汇编必须同时被 Clang 集成汇编器和 REIMU 接受；Clang 能收但 REIMU 不认的语法不要用。
-- 运行时汇编和你的 MIR 的 ABI 必须一致（参数、返回值、对齐），先写死一个约定并记录在 `docs/DESIGN.md`。
-- 调试：失败用例日志在 `target/tests/run-xxxx/NNNN/`，有 `.command/.stdout/.stderr`；REIMU 的 trace 模式可以单步查。
+C8 的能力已随 C7 的完整回归验证，无需另写容器汇编运行时。
+
+关键约定：
+
+- 内部聚合参数传独立副本地址，聚合返回使用隐藏首参数；外部接口遵守标量/指针 ILP32 ABI。
+- 参数前八个机器位置为 a0–a7，后续位置在调用时 sp+0 起；函数栈帧始终按 16 字节对齐。
+- 分配池使用 s0–s11，函数保存实际使用的 s 寄存器，scratch 与参数寄存器独立保留。
+- 栈帧包含最大出参区、局部/聚合对象、spill、s 保存区和必要的 ra 槽；大偏移用 t6 展开。
+- 条件分支只跨过短跳转展开；内部目标转移使用可远距离展开的 `tail`，保留 ra。
+- Clang 生成 `.o` 成功仍可能留下越界跳转重定位，需要检查实际距离，并保留 REIMU 链接执行验证。
+- `tail` 在这里是跳转编码方式，源码尾递归优化仍是后续任务。
+
+```bash
+# 默认 linear
+make test STAGE=codegen FILTER=
+# 全栈对照
+make test STAGE=codegen FILTER= \
+  CODEGEN='./build/rxc --stage codegen {source} --regalloc stack -o {output}'
+# 生成并运行远控制流、外部 ABI、递归与大帧边界检查
+python3 scripts/check_codegen_boundaries.py
+```
+
+边界脚本使用 `build/rxc`、`clang-22`、`llvm-readobj-22` 及已构建的
+`target/reimu/linux/x86_64/release/reimu`。产物只留在 `target/tests/`，不增加评测 runner 的 Clang 依赖。
+复用 runner 汇编的批量检查命令见 [PHASE3 实际验收记录](PHASE3.md#4-c10-实际验收记录2026-11-20)。
+模块职责和算法见 [DESIGN §14](DESIGN.md#14-自研-rv32im-后端)。
 
 ---
 
-## 8. W13-W16：Optimize（课程要求六项）
+## 8. W13-W16：Optimize（下一阶段）
 
-规范明确“No specific optimization is mandatory”，但 `requirement.md` 要求六项必做，按课程要求执行。
-在 MIR 上按这个顺序上，每加一个 pass 都跑两遍测试：`official:optimization` 看周期，`official:codegen` 保正确。
+以 `requirement.md` 的六项要求为准。基础寄存器分配已在 C9 完成，剩余 pass 按小步实现。
+先运行 optimization 集建立当前 linear 的正确性、超时和 cycles 基线，再选一个 pass。
+pass 放在 LLVM 子集 IR 或 MIR 的哪一层，应根据输入形式和变换需求决定，不先固定所有优化层次。
 
-1. **常量传播 + 分支折叠**（worklist；等价于简化版 SCCP，不做 SSA 也行）。
-2. **死代码消除**（从有副作用的指令反向标记，扫掉未标记）。
-3. **函数内联**（小函数、单调用点优先；带递归/增长阈值保护）。
-4. **尾递归优化**（识别 `call self` 后直接 `ret`，改写为循环）。
-5. **除法/模魔术数优化**（除以常量 → `mulhi + shift + 修正`；注意负数、`INT_MIN`、除数为 2 的幂、`-1`；有符号/无符号分开）。
-6. **寄存器分配**（全局线性扫描：数据流求活跃区间 → 扫描分配 → spill；把热循环变量优先留在寄存器里）。
+1. 常量传播与分支折叠，保留整数回绕、移位和有符号语义。
+2. 死代码消除，依据 def/use 和内存/调用副作用保守处理。
+3. 函数内联，控制递归和代码增长，保留参数求值顺序与聚合快照。
+4. 源码尾递归优化，正确处理参数同时更新，改写为循环。
+5. 常量除法/模优化，区分有符号/无符号，覆盖负数、INT_MIN、二次幂及修正项。
+6. 寄存器分配调优：根据实际 spill 与热点数据决定是否增加区间拆分、槽位复用或更大的分配池。
 
-| 周 | 目标 |
-|---|---|
-| W13 | 1+2 完成，周期明显下降 |
-| W14 | 3+4 完成 |
-| W15 | 5+6 完成，重点调 `matrix-multiply / jacobi-stencil / floyd-warshall / knapsack` |
-| W16 | 全量回归 + 热点调优 + 排名冲刺 |
+每个 pass 先用小例子解释变换前后，再跑相关主题、完整 CodeGen 和 IR；影响语义接口时补语义回归。
+性能比较使用同一工具链、资源限制、源码与输入，不能拿静态帧之和当动态栈峰值。
 
-测量方式：`make test FILTER=official:optimization` 会打印每个 io 的 REIMU cycles 并生成 `optimization-cycles.json`（`RUN` 里的 `{profile}` 不能省，也不要用 `--silent`）。
+```bash
+make test FILTER=official:optimization STAGE=optimization
+```
+
+runner 通过 CODEGEN 编译这些用例，不需要新增 CLI 的 optimization 阶段。
+保留 `{profile}`，记录 REIMU cycles；本次 C10 尚未运行该集合，不宣称 Optimize 验收通过。
 
 ---
 
@@ -300,7 +279,7 @@ official:semantic:comprehensive-*
 | W7 | IR 高级 | 结构体/数组/Box/Vec IR 跑通 |
 | W8 | **IR 验收** | `make test STAGE=ir` 全绿 |
 | W9-10 | 后端基础 | 指令选择 + 调用约定 |
-| W11 | 运行时 | Box/Vec/derive 汇编运行时 |
+| W11 | 聚合与组合功能 | 聚合 ABI、GEP 与 Box/Vec/derive 既有 IR |
 | W12 | **CodeGen 验收** | `make test STAGE=codegen` 全绿 |
 | W13-15 | 优化 | 六项必做逐个落地并量化 |
 | W16 | **Optimize 验收** | 全量测试绿 + 周期排名冲刺 |
@@ -311,7 +290,8 @@ official:semantic:comprehensive-*
 
 ```sh
 # 构建
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug && cmake --build build -j32
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j8
 
 # 只跑语义（快）
 make test FILTER=official:semantic STAGE=semantic
@@ -338,4 +318,5 @@ clang --target=riscv32-unknown-elf -march=rv32im -mabi=ilp32 -O2 -fno-builtin -S
 
 ---
 
-**现在立刻做的三件事**：① 按第 4 节搭骨架并跑通 `semantic:entry` 的调用链；② 按规范顺序通读 `undefined-behavior` → `tokens` → `items` → `types` → `expressions`，并看 `entry`/`names-and-shadowing` 全部 `.rx`；③ 写 AST 节点定义和 `--dump-ast`（记得丢弃 `use`/lifetime）。
+**下一步**：进入 Optimize，先测 `official:optimization` 的当前基线，再选择一个优化 pass。
+保留 stack 模式作正确性对照，后续性能与本次 [CodeGen 基线](codegen-baseline.json) 使用一致口径。
