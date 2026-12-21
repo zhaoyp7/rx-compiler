@@ -13,6 +13,7 @@ struct Options {
     bool hasOutput = false;
     std::string output;
     std::string regalloc = "linear";
+    std::string optimize;
 };
 
 std::optional<Options> parseArgs(int argc, char** argv);

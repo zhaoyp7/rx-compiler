@@ -236,5 +236,8 @@ const std::vector<NamedType> &Module::getTypes() const {
 const std::vector<Function> &Module::getFunctions() const {
   return functions;
 }
+std::vector<Function> &Module::getFunctions() {
+  return functions;
+}
 
 } // namespace rx::ir

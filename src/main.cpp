@@ -14,6 +14,7 @@
 #include "codegen/backend.h"
 #include "ir/generator.h"
 #include "ir/ir.h"
+#include "ir/optimize.h"
 #include "sema/analyzer.h"
 
 int main(int argc, char** argv) {
@@ -84,7 +85,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         rx::IrGenerator generator(result.crate, analyzer);
-        if (!generator.generate(output)) {
+        bool generated;
+        if (options->optimize == "on") {
+            rx::ir::Module module;
+            if (!generator.buildModule(module)) {
+                std::cerr << "failed to build IR for optimization\n";
+                return 1;
+            }
+            rx::ir::optimizeModule(module);
+            generated = module.print(output);
+        } else {
+            generated = generator.generate(output);
+        }
+        if (!generated) {
             std::cerr << "failed to generate IR\n";
             return 1;
         }
@@ -110,6 +123,9 @@ int main(int argc, char** argv) {
         if (!generator.buildModule(module)) {
             std::cerr << "failed to build IR for codegen\n";
             return 1;
+        }
+        if (options->optimize != "off") {
+            rx::ir::optimizeModule(module);
         }
         std::ofstream output(options->output, std::ios::binary);
         if (!output) {

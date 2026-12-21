@@ -1,0 +1,446 @@
+#include "ir/optimize.h"
+#include "ir/ir.h"
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace rx::ir {
+namespace {
+struct IntConstant {
+  int width;
+  std::uint32_t bits;
+};
+enum class FactKind { Pending, Constant, Varying };
+struct Fact {
+  FactKind kind = FactKind::Pending;
+  IntConstant constant{};
+};
+using KnownValues = std::unordered_map<std::string, IntConstant>;
+using ScalarSlots = std::unordered_set<std::string>;
+using Facts = std::unordered_map<std::string, Fact>;
+
+int integerWidth(std::string type) {
+  if (type == "i1") {
+    return 1;
+  } else if (type == "i8") {
+    return 8;
+  } else if (type == "i32") {
+    return 32;
+  } else {
+    return 0;
+  }
+}
+IntConstant parseIntConstant(std::string token, int width) {
+  if (width == 0) {
+    return IntConstant{0, 0};
+  } else if (width == 1) {
+    return IntConstant{1, (token == "true") ? 1u : 0u};
+  }
+  std::int64_t parsed = std::stoll(token);
+  std::uint64_t modulus = (std::uint64_t)1 << width;
+  std::uint64_t mask = modulus - 1;
+  std::uint32_t bits = parsed & mask;
+  return IntConstant{width, bits};
+}
+std::string formatIntConstant(IntConstant value) {
+  if (value.width == 1) {
+    return (value.bits ? "true" : "false");
+  } else {
+    return std::to_string(value.bits);
+  }
+}
+IntConstant foldBinary(std::string op, IntConstant lhs, IntConstant rhs) {
+  int width = lhs.width;
+  std::uint64_t mask = ((std::uint64_t)1 << width) - 1;
+  std::uint64_t left = lhs.bits;
+  std::uint64_t right = rhs.bits;
+  std::uint64_t ans;
+  if (op == "mul") {
+    ans = left * right;
+  } else if (op == "add") {
+    ans = left + right;
+  } else if (op == "sub") {
+    ans = left - right;
+  } else if (op == "and") {
+    ans = left & right;
+  } else if (op == "or") {
+    ans = left | right;
+  } else if (op == "xor") {
+    ans = left ^ right;
+  } else if (op == "shl" || op == "lshr" || op == "ashr") {
+    if (right >= (std::uint64_t)(width)) {
+      return IntConstant{0, 0};
+    }
+    if (op == "shl") {
+      ans = left << right;
+    } else {
+      ans = left >> right;
+      std::uint64_t signBit = ((std::uint64_t)1 << (width - 1));
+      if (op == "ashr" && (left & signBit) != 0) {
+        ans |= mask ^ (mask >> right);
+      }
+    }
+  } else if (op == "udiv" || op == "urem") {
+    if (right == 0) {
+      return IntConstant{0, 0};
+    }
+    ans = (op == "udiv" ? left / right : left % right);
+  } else if (op == "sdiv" || op == "srem") {
+    std::int64_t signBit = ((std::int64_t)1 << (width - 1));
+    std::int64_t signedLeft = (std::int64_t)(left);
+    std::int64_t signedRight = (std::int64_t)(right);
+    if (signedLeft >= signBit) {
+      signedLeft -= signBit * 2;
+    }
+    if (signedRight >= signBit) {
+      signedRight -= signBit * 2;
+    }
+    if (signedRight == 0 || (signedLeft == -signBit && signedRight == -1)) {
+      return IntConstant{0, 0};
+    }
+    ans = (op == "sdiv" ? signedLeft / signedRight : signedLeft % signedRight);
+  } else {
+    return IntConstant{0, 0};
+  }
+  return IntConstant{width, (std::uint32_t)(ans & mask)};
+}
+IntConstant foldCompare(std::string pred, IntConstant lhs, IntConstant rhs) {
+  std::int64_t left = lhs.bits;
+  std::int64_t right = rhs.bits;
+  if (pred == "eq") {
+    return IntConstant{1, (lhs.bits == rhs.bits ? 1u : 0u)};
+  } else if (pred == "ne") {
+    return IntConstant{1, (lhs.bits != rhs.bits ? 1u : 0u)};
+  }
+  if (pred[0] == 's') {
+    std::int64_t signBit = ((std::int64_t)1 << (lhs.width - 1));
+    if (left >= signBit) {
+      left -= signBit * 2;
+    }
+    if (right >= signBit) {
+      right -= signBit * 2;
+    }
+  }
+  bool ans;
+  if (pred == "slt" || pred == "ult") {
+    ans = (left < right);
+  } else if (pred == "sle" || pred == "ule") {
+    ans = (left <= right);
+  } else if (pred == "sgt" || pred == "ugt") {
+    ans = (left > right);
+  } else if (pred == "sge" || pred == "uge") {
+    ans = (left >= right);
+  } else {
+    return IntConstant{0, 0};
+  }
+  return IntConstant{1, (ans ? 1u : 0u)};
+}
+IntConstant foldCast(std::string op, IntConstant input, int targetWidth) {
+  if (op == "zext") {
+    return IntConstant{targetWidth, input.bits};
+  } else if (op == "trunc") {
+    std::uint64_t mask = ((std::uint64_t)1 << targetWidth) - 1;
+    return IntConstant{targetWidth, (std::uint32_t)(input.bits & mask)};
+  }
+  return IntConstant{0, 0};
+}
+int valueStart(const Instruction &inst, int index) {
+  auto kind = inst.kind;
+  if (kind == Instruction::Kind::RET || kind == Instruction::Kind::LOAD ||
+      kind == Instruction::Kind::STORE || kind == Instruction::Kind::BINARY ||
+      kind == Instruction::Kind::ICMP) {
+    return 0;
+  } else if (kind == Instruction::Kind::CALL) {
+    return inst.operands[index].rfind(' ') + 1;
+  } else if (kind == Instruction::Kind::GEP) {
+    return (index == 0) ? 0 : (inst.operands[index].rfind(' ') + 1);
+  } else if (kind == Instruction::Kind::BR) {
+    return (inst.operands.size() == 3 && index == 0) ? 0 : -1;
+  } else if (kind == Instruction::Kind::CAST) {
+    return (index == 0) ? 0 : -1;
+  }
+  return -1;
+}
+IntConstant readConstant(std::string token, int width, const KnownValues &values) {
+  if (token[0] == '%') {
+    auto it = values.find(token);
+    return (it == values.end() ? IntConstant{} : it->second);
+  }
+  return parseIntConstant(token, width);
+}
+IntConstant evaluateScalar(const Instruction &inst, const KnownValues &values) {
+  int width = integerWidth(inst.type);
+  if (inst.kind == Instruction::Kind::BINARY || inst.kind == Instruction::Kind::ICMP) {
+    IntConstant lhs = readConstant(inst.operands[0], width, values);
+    IntConstant rhs = readConstant(inst.operands[1], width, values);
+    if (lhs.width == 0 || rhs.width == 0) {
+      return IntConstant{0, 0};
+    }
+    if (inst.kind == Instruction::Kind::BINARY) {
+      return foldBinary(inst.op, lhs, rhs);
+    } else {
+      return foldCompare(inst.op, lhs, rhs);
+    }
+  } else if (inst.kind == Instruction::Kind::CAST) {
+    IntConstant value = readConstant(inst.operands[0], width, values);
+    if (value.width == 0) {
+      return IntConstant{0, 0};
+    }
+    int targetWidth = integerWidth(inst.operands[1]);
+    return foldCast(inst.op, value, targetWidth);
+  }
+  return IntConstant{0, 0};
+}
+void replaceKnownUses(Instruction &inst, const Facts &values) {
+  for (int i = 0; i < (int) inst.operands.size(); i++) {
+    int st = valueStart(inst, i);
+    if (st == -1) {
+      continue;
+    }
+    std::string token = inst.operands[i].substr(st);
+    auto it = values.find(token);
+    if (it == values.end() || it->second.kind != FactKind::Constant) {
+      continue;
+    }
+    std::string tmp = formatIntConstant(it->second.constant);
+    inst.operands[i].replace(st, inst.operands[i].size() - st, tmp);
+  }
+}
+void foldBranch(Instruction &inst) {
+  if (inst.kind != Instruction::Kind::BR || inst.operands.size() != 3) {
+    return ;
+  }
+  std::string condition = inst.operands[0];
+  if (condition != "true" && condition != "false") {
+    return;
+  }
+  std::string target = inst.operands[(condition == "true") ? 1 : 2];
+  inst.operands = {target};
+}
+ScalarSlots collectScalarSlots(const Function &function) {
+  ScalarSlots ans;
+  for (const auto &block : function.blocks) {
+    for (const auto &inst : block.insts) {
+      if (inst.kind != Instruction::Kind::ALLOCA) {
+        continue;
+      }
+      int width = integerWidth(inst.type);
+      if (width) {
+        ans.insert(inst.result);
+      }
+    }
+  }
+  for (const auto &block : function.blocks) {
+    for (const auto &inst : block.insts) {
+      for (int i = 0; i < (int) inst.operands.size(); i++) {
+        if (inst.kind == Instruction::Kind::LOAD && i == 0) {
+          continue;
+        } else if (inst.kind == Instruction::Kind::STORE && i == 1) {
+          continue;
+        }
+        int st = valueStart(inst, i);
+        if (st == -1) {
+          continue;
+        }
+        std::string token = inst.operands[i].substr(st);
+        auto it = ans.find(token);
+        if (it != ans.end()) {
+          ans.erase(it);
+        }
+      }
+    }
+  }
+  return ans;
+}
+std::vector<int> getSuccessors(const BasicBlock &block, const std::unordered_map<std::string, int> &labelToIndex) {
+  std::vector<int> ans;
+  const Instruction &last = block.insts.back();
+  if (last.kind == Instruction::Kind::BR) {
+    if (last.operands.size() == 1) {
+      ans.push_back(labelToIndex.at(last.operands[0]));
+    } else if (last.operands.size() == 3) {
+      ans.push_back(labelToIndex.at(last.operands[1]));
+      ans.push_back(labelToIndex.at(last.operands[2]));
+    }
+  }
+  return ans;
+}
+bool sameFact(const Fact &a, const Fact &b) {
+  if (a.kind != b.kind) {
+    return false;
+  }
+  if (a.kind != FactKind::Constant) {
+    return true;
+  }
+  return (a.constant.width == b.constant.width && a.constant.bits == b.constant.bits);
+}
+Fact mergeFacts(Fact a, Fact b) {
+  if (a.kind == FactKind::Pending) {
+    return b;
+  } else if (b.kind == FactKind::Pending) {
+    return a;
+  } else if (a.kind == FactKind::Varying || b.kind == FactKind::Varying) {
+    return Fact{FactKind::Varying, IntConstant{}};
+  } else if (a.constant.width == b.constant.width && a.constant.bits == b.constant.bits) {
+    return a;
+  } else {
+    return Fact{FactKind::Varying, IntConstant{}};
+  }
+}
+Fact readFact(std::string token, int width, const Facts &values) {
+  if (token[0] == '%') {
+    return values.at(token);
+  }
+  IntConstant value = parseIntConstant(token, width);
+  if (value.width == 0) {
+    return Fact{FactKind::Varying, IntConstant{}};
+  }
+  return Fact{FactKind::Constant, value};
+}
+Fact evaluateScalar(const Instruction &inst, const Facts &values) {
+  IntConstant ans{};
+  if (inst.kind == Instruction::Kind::BINARY || inst.kind == Instruction::Kind::ICMP) {
+    int width = integerWidth(inst.type);
+    Fact lhs = readFact(inst.operands[0], width, values);
+    Fact rhs = readFact(inst.operands[1], width, values);
+    if (lhs.kind == FactKind::Varying || rhs.kind == FactKind::Varying) {
+      return Fact{FactKind::Varying, IntConstant{}};
+    }
+    if (lhs.kind == FactKind::Pending || rhs.kind == FactKind::Pending) {
+      return Fact{};
+    }
+    if (inst.kind == Instruction::Kind::BINARY) {
+      ans = foldBinary(inst.op, lhs.constant, rhs.constant);
+    } else {
+      ans = foldCompare(inst.op, lhs.constant, rhs.constant);
+    }
+  } else if (inst.kind == Instruction::Kind::CAST) {
+    int width = integerWidth(inst.type);
+    int targetWidth = integerWidth(inst.operands[1]);
+    Fact value = readFact(inst.operands[0], width, values);
+    if (value.kind != FactKind::Constant) {
+      return value;
+    }
+    ans = foldCast(inst.op, value.constant, targetWidth);
+  }
+  if (ans.width == 0) {
+    return Fact{FactKind::Varying, IntConstant{}};
+  } else {
+    return Fact{FactKind::Constant, ans};
+  }
+}
+void propagateConstants(Function &function) {
+  int blockCount = function.blocks.size();
+  std::unordered_map<std::string, int> labelToIndex;
+  for (int i = 0; i < blockCount; i++) {
+    labelToIndex.emplace(function.blocks[i].label, i);
+  }
+  std::vector<std::vector<int>> successors(blockCount);
+  std::vector<std::vector<int>> predecessors(blockCount);
+  for (int i = 0; i < blockCount; i++) {
+    successors[i] = getSuccessors(function.blocks[i], labelToIndex);
+    for (int next : successors[i]) {
+      predecessors[next].push_back(i);
+    }
+  }
+  std::vector<bool> reachable(blockCount, false);
+  std::vector<int> pending{0};
+  reachable[0] = true;
+  while (!pending.empty()) {
+    int block = pending.back();
+    pending.pop_back();
+    for (int next : successors[block]) {
+      if (!reachable[next]) {
+        reachable[next] = true;
+        pending.push_back(next);
+      }
+    }
+  }
+  Facts values;
+  for (const auto &param : function.params) {
+    values["%" + param.name] = Fact{FactKind::Varying, IntConstant{}};
+  }
+  for (const auto &block : function.blocks) {
+    for (const auto &inst : block.insts) {
+      if (inst.result != "") {
+        values[inst.result] = Fact{};
+      }
+    }
+  }
+  ScalarSlots slots = collectScalarSlots(function);
+  std::unordered_map<std::string, int> slotIds;
+  int slotCount = 0;
+  for (const auto &slot : slots) {
+    slotIds[slot] = slotCount++;
+  }
+  std::vector<std::vector<Fact>> in(blockCount, std::vector<Fact>(slotCount));
+  std::vector<std::vector<Fact>> out(blockCount, std::vector<Fact>(slotCount));
+  std::vector<Fact> entry(slotCount, Fact{FactKind::Varying, IntConstant{}});
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (int b = 0; b < blockCount; b++) {
+      if (!reachable[b]) {
+        continue;
+      }
+      std::vector<Fact> newIn(slotCount, Fact{FactKind::Pending, IntConstant{}});
+      if (b == 0) {
+        newIn = entry;
+      }
+      for (auto pre : predecessors[b]) {
+        if (reachable[pre]) {
+          for (int i = 0; i < slotCount; i++) {
+            newIn[i] = mergeFacts(newIn[i], out[pre][i]);
+          }
+        }
+      }
+      in[b] = newIn;
+      std::vector<Fact> cur = in[b];
+      for (const auto &inst : function.blocks[b].insts) {
+        if (inst.kind == Instruction::Kind::STORE) {
+          auto it = slotIds.find(inst.operands[1]);
+          if (it == slotIds.end()) {
+            continue;
+          }
+          int id = it->second;
+          Fact fact = readFact(inst.operands[0], integerWidth(inst.type), values);
+          cur[id] = fact;
+        } else if (inst.kind == Instruction::Kind::LOAD) {
+          auto it = slotIds.find(inst.operands[0]);
+          Fact fact = (it == slotIds.end() ? Fact{FactKind::Varying, IntConstant{}} : cur[it->second]);
+          changed |= !sameFact(values[inst.result], fact);
+          values[inst.result] = mergeFacts(values[inst.result], fact);
+        } else if (inst.result != "") {
+          Fact fact = evaluateScalar(inst, values);
+          changed |= !sameFact(values[inst.result], fact);
+          values[inst.result] = mergeFacts(values[inst.result], fact);
+        }
+      }
+      for (int i = 0; i < slotCount; i++) {
+        changed |= !sameFact(out[b][i], cur[i]);
+      }
+      out[b] = cur;
+    }
+  }
+  for (int b = 0; b < blockCount; b++) {
+    if (reachable[b]) {
+      for (auto &inst : function.blocks[b].insts) {
+        replaceKnownUses(inst, values);
+      }
+      foldBranch(function.blocks[b].insts.back());
+    }
+  }
+}
+
+} // namespace
+
+void optimizeModule(Module &module) {
+  for (Function &function : module.getFunctions()) {
+    if (!function.isDeclaration) {
+      propagateConstants(function);
+    }
+  }
+}
+
+} // namespace rx::ir

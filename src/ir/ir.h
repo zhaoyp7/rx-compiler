@@ -82,6 +82,7 @@ public:
 
   const std::vector<NamedType> &getTypes() const;
   const std::vector<Function> &getFunctions() const;
+  std::vector<Function> &getFunctions();
 
 private:
   std::vector<NamedType> types;

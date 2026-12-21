@@ -8,8 +8,9 @@ namespace {
 
 const char* kUsage =
     "usage: rxc --stage <parse|ast|semantic|ir|codegen> <source> [-o <output>] "
-    "[--regalloc <stack|linear>]\n"
-    "       --regalloc selects CodeGen register allocation (default: linear)";
+    "[--regalloc <stack|linear>] [--opt <on|off>]\n"
+    "       --regalloc selects CodeGen register allocation (default: linear)\n"
+    "       --opt controls IR optimization (default: off for ir, on for codegen)";
 
 bool isKnownStage(const std::string& stage) {
     return stage == "parse" || stage == "ast" || stage == "semantic" ||
@@ -44,6 +45,17 @@ std::optional<Options> parseArgs(int argc, char** argv) {
             if (options.regalloc != "stack" && options.regalloc != "linear") {
                 std::cerr << "unknown register allocation mode: "
                           << options.regalloc << "\n" << kUsage << "\n";
+                return std::nullopt;
+            }
+        } else if (arg == "--opt") {
+            if (i + 1 >= argc) {
+                std::cerr << kUsage << "\n";
+                return std::nullopt;
+            }
+            options.optimize = argv[++i];
+            if (options.optimize != "on" && options.optimize != "off") {
+                std::cerr << "unknown optimization mode: "
+                          << options.optimize << "\n" << kUsage << "\n";
                 return std::nullopt;
             }
         } else if (arg.size() > 1 && arg[0] == '-') {
