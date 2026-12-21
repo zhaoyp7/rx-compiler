@@ -162,7 +162,8 @@ int valueStart(const Instruction &inst, int index) {
   }
   return -1;
 }
-IntConstant readConstant(std::string token, int width, const KnownValues &values) {
+IntConstant readConstant(std::string token, int width,
+                         const KnownValues &values) {
   if (token[0] == '%') {
     auto it = values.find(token);
     return (it == values.end() ? IntConstant{} : it->second);
@@ -171,7 +172,8 @@ IntConstant readConstant(std::string token, int width, const KnownValues &values
 }
 IntConstant evaluateScalar(const Instruction &inst, const KnownValues &values) {
   int width = integerWidth(inst.type);
-  if (inst.kind == Instruction::Kind::BINARY || inst.kind == Instruction::Kind::ICMP) {
+  if (inst.kind == Instruction::Kind::BINARY ||
+      inst.kind == Instruction::Kind::ICMP) {
     IntConstant lhs = readConstant(inst.operands[0], width, values);
     IntConstant rhs = readConstant(inst.operands[1], width, values);
     if (lhs.width == 0 || rhs.width == 0) {
@@ -193,7 +195,7 @@ IntConstant evaluateScalar(const Instruction &inst, const KnownValues &values) {
   return IntConstant{0, 0};
 }
 void replaceKnownUses(Instruction &inst, const Facts &values) {
-  for (int i = 0; i < (int) inst.operands.size(); i++) {
+  for (int i = 0; i < (int)inst.operands.size(); i++) {
     int st = valueStart(inst, i);
     if (st == -1) {
       continue;
@@ -209,7 +211,7 @@ void replaceKnownUses(Instruction &inst, const Facts &values) {
 }
 void foldBranch(Instruction &inst) {
   if (inst.kind != Instruction::Kind::BR || inst.operands.size() != 3) {
-    return ;
+    return;
   }
   std::string condition = inst.operands[0];
   if (condition != "true" && condition != "false") {
@@ -233,7 +235,7 @@ ScalarSlots collectScalarSlots(const Function &function) {
   }
   for (const auto &block : function.blocks) {
     for (const auto &inst : block.insts) {
-      for (int i = 0; i < (int) inst.operands.size(); i++) {
+      for (int i = 0; i < (int)inst.operands.size(); i++) {
         if (inst.kind == Instruction::Kind::LOAD && i == 0) {
           continue;
         } else if (inst.kind == Instruction::Kind::STORE && i == 1) {
@@ -253,7 +255,9 @@ ScalarSlots collectScalarSlots(const Function &function) {
   }
   return ans;
 }
-std::vector<int> getSuccessors(const BasicBlock &block, const std::unordered_map<std::string, int> &labelToIndex) {
+std::vector<int>
+getSuccessors(const BasicBlock &block,
+              const std::unordered_map<std::string, int> &labelToIndex) {
   std::vector<int> ans;
   const Instruction &last = block.insts.back();
   if (last.kind == Instruction::Kind::BR) {
@@ -273,7 +277,8 @@ bool sameFact(const Fact &a, const Fact &b) {
   if (a.kind != FactKind::Constant) {
     return true;
   }
-  return (a.constant.width == b.constant.width && a.constant.bits == b.constant.bits);
+  return (a.constant.width == b.constant.width &&
+          a.constant.bits == b.constant.bits);
 }
 Fact mergeFacts(Fact a, Fact b) {
   if (a.kind == FactKind::Pending) {
@@ -282,7 +287,8 @@ Fact mergeFacts(Fact a, Fact b) {
     return a;
   } else if (a.kind == FactKind::Varying || b.kind == FactKind::Varying) {
     return Fact{FactKind::Varying, IntConstant{}};
-  } else if (a.constant.width == b.constant.width && a.constant.bits == b.constant.bits) {
+  } else if (a.constant.width == b.constant.width &&
+             a.constant.bits == b.constant.bits) {
     return a;
   } else {
     return Fact{FactKind::Varying, IntConstant{}};
@@ -300,7 +306,8 @@ Fact readFact(std::string token, int width, const Facts &values) {
 }
 Fact evaluateScalar(const Instruction &inst, const Facts &values) {
   IntConstant ans{};
-  if (inst.kind == Instruction::Kind::BINARY || inst.kind == Instruction::Kind::ICMP) {
+  if (inst.kind == Instruction::Kind::BINARY ||
+      inst.kind == Instruction::Kind::ICMP) {
     int width = integerWidth(inst.type);
     Fact lhs = readFact(inst.operands[0], width, values);
     Fact rhs = readFact(inst.operands[1], width, values);
@@ -330,21 +337,29 @@ Fact evaluateScalar(const Instruction &inst, const Facts &values) {
     return Fact{FactKind::Constant, ans};
   }
 }
-void propagateConstants(Function &function) {
+
+
+struct InstructionPosition {
+  int block;
+  int inst;
+};
+std::vector<std::vector<int>> buildSuccessors(const Function &function) {
   int blockCount = function.blocks.size();
   std::unordered_map<std::string, int> labelToIndex;
   for (int i = 0; i < blockCount; i++) {
-    labelToIndex.emplace(function.blocks[i].label, i);
+    labelToIndex[function.blocks[i].label] = i;
   }
   std::vector<std::vector<int>> successors(blockCount);
-  std::vector<std::vector<int>> predecessors(blockCount);
   for (int i = 0; i < blockCount; i++) {
     successors[i] = getSuccessors(function.blocks[i], labelToIndex);
-    for (int next : successors[i]) {
-      predecessors[next].push_back(i);
-    }
   }
-  std::vector<bool> reachable(blockCount, false);
+  return successors;
+}
+std::vector<bool> findReachableBlocks(const std::vector<std::vector<int>> &successors) {
+  std::vector<bool> reachable(successors.size());
+  for (int i = 0; i < reachable.size(); i++) {
+    reachable[i] = false;
+  }
   std::vector<int> pending{0};
   reachable[0] = true;
   while (!pending.empty()) {
@@ -357,6 +372,18 @@ void propagateConstants(Function &function) {
       }
     }
   }
+  return reachable;
+}
+void propagateConstants(Function &function) {
+  int blockCount = function.blocks.size();
+  std::vector<std::vector<int>> successors = buildSuccessors(function);
+  std::vector<std::vector<int>> predecessors(blockCount);
+  for (int i = 0; i < blockCount; i++) {
+    for (int next : successors[i]) {
+      predecessors[next].push_back(i);
+    }
+  }
+  std::vector<bool> reachable = findReachableBlocks(successors);
   Facts values;
   for (const auto &param : function.params) {
     values["%" + param.name] = Fact{FactKind::Varying, IntConstant{}};
@@ -384,7 +411,8 @@ void propagateConstants(Function &function) {
       if (!reachable[b]) {
         continue;
       }
-      std::vector<Fact> newIn(slotCount, Fact{FactKind::Pending, IntConstant{}});
+      std::vector<Fact> newIn(slotCount,
+                              Fact{FactKind::Pending, IntConstant{}});
       if (b == 0) {
         newIn = entry;
       }
@@ -404,11 +432,14 @@ void propagateConstants(Function &function) {
             continue;
           }
           int id = it->second;
-          Fact fact = readFact(inst.operands[0], integerWidth(inst.type), values);
+          Fact fact =
+              readFact(inst.operands[0], integerWidth(inst.type), values);
           cur[id] = fact;
         } else if (inst.kind == Instruction::Kind::LOAD) {
           auto it = slotIds.find(inst.operands[0]);
-          Fact fact = (it == slotIds.end() ? Fact{FactKind::Varying, IntConstant{}} : cur[it->second]);
+          Fact fact =
+              (it == slotIds.end() ? Fact{FactKind::Varying, IntConstant{}}
+                                   : cur[it->second]);
           changed |= !sameFact(values[inst.result], fact);
           values[inst.result] = mergeFacts(values[inst.result], fact);
         } else if (inst.result != "") {
@@ -432,6 +463,117 @@ void propagateConstants(Function &function) {
     }
   }
 }
+bool isDceRoot(const Instruction &inst, const ScalarSlots &slots) {
+  if (inst.isTerminator()) {
+    return true;
+  } else if (inst.kind == Instruction::Kind::CALL || inst.kind == Instruction::Kind::STORE) {
+    return true;
+  } else if (inst.kind == Instruction::Kind::LOAD) {
+    return (slots.find(inst.operands[0]) == slots.end());
+  }
+  return false;
+}
+void removeUnreachableBlocks(Function &function) {
+  auto successors = buildSuccessors(function);
+  auto reachable = findReachableBlocks(successors);
+  std::vector<BasicBlock> ans;
+  for (int i = 0; i < (int) function.blocks.size(); i++) {
+    if (reachable[i]) {
+      ans.push_back(std::move(function.blocks[i]));
+    }
+  }
+  function.blocks = std::move(ans);
+}
+bool removeUnusedInstructions(Function &function, const ScalarSlots &slots) {
+  bool flag = false;
+  std::unordered_map<std::string, InstructionPosition> definitions;
+  std::vector<std::vector<bool>> live(function.blocks.size());
+  std::vector<InstructionPosition> pending;
+  for (int b = 0; b < (int) function.blocks.size(); b++) {
+    for (int i = 0; i < (int) function.blocks[b].insts.size(); i++) {
+      live[b].push_back(false);
+      const auto &inst = function.blocks[b].insts[i];
+      if (inst.result != "") {
+        definitions[inst.result] = InstructionPosition{b, i};
+      }
+      if (isDceRoot(inst, slots)) {
+        live[b][i] = true;
+        pending.push_back(InstructionPosition{b, i});
+      }
+    }
+  }
+  while (!pending.empty()) {
+    InstructionPosition pos = pending.back();
+    pending.pop_back();
+    const Instruction &inst = function.blocks[pos.block].insts[pos.inst];
+    for (int i = 0; i < (int) inst.operands.size(); i++) {
+      int st = valueStart(inst, i);
+      if (st == -1) {
+        continue;
+      }
+      std::string token = inst.operands[i].substr(st);
+      auto it = definitions.find(token);
+      if (it != definitions.end()) {
+        auto pos = it->second;
+        if (!live[pos.block][pos.inst]) {
+          live[pos.block][pos.inst] = true;
+          pending.push_back(pos);
+        }
+      }
+    }
+  }
+  for (int b = 0; b < (int) function.blocks.size(); b++) {
+    std::vector<Instruction> kept;
+    for (int i = 0; i < (int) live[b].size(); i++) {
+      if (live[b][i]) {
+        kept.push_back(function.blocks[b].insts[i]);
+      }
+    }
+    flag |= (kept.size() != live[b].size());
+    function.blocks[b].insts = kept;
+  }
+  return flag;
+}
+bool removeUnreadSlotStores(Function &function, const ScalarSlots &slots) {
+  bool flag = false;
+  ScalarSlots readSlots;
+  for (const auto &block : function.blocks) {
+    for (const auto &inst : block.insts) {
+      if (inst.kind == Instruction::Kind::LOAD) {
+        std::string token = inst.operands[0];
+        if (slots.find(token) != slots.end()) {
+          readSlots.insert(token);
+        }
+      }
+    }
+  }
+  for (int b = 0; b < (int) function.blocks.size(); b++) {
+    std::vector<Instruction> kept;
+    for (int i = 0; i < (int) function.blocks[b].insts.size(); i++) {
+      const auto &inst = function.blocks[b].insts[i];
+      if (inst.kind == Instruction::Kind::STORE) {
+        std::string addr = inst.operands[1];
+        if (slots.find(addr) != slots.end() && readSlots.find(addr) == readSlots.end()) {
+          continue;
+        }
+      }
+      kept.push_back(inst);
+    }
+    flag |= (kept.size() != function.blocks[b].insts.size());
+    function.blocks[b].insts = kept;
+  }
+  return flag;
+}
+void eliminateDeadCode(Function &function) {
+  removeUnreachableBlocks(function);
+  bool flag = true;
+  while (flag) {
+    flag = false;
+    ScalarSlots slots = collectScalarSlots(function);
+    flag |= removeUnusedInstructions(function, slots);
+    flag |= removeUnreadSlotStores(function, slots);
+  }
+}
 
 } // namespace
 
@@ -439,6 +581,7 @@ void optimizeModule(Module &module) {
   for (Function &function : module.getFunctions()) {
     if (!function.isDeclaration) {
       propagateConstants(function);
+      eliminateDeadCode(function);
     }
   }
 }
