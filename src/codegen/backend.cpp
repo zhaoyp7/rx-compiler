@@ -15,6 +15,10 @@ const char *binaryMnemonic(MOpcode opcode) {
     return "sub";
   } else if (opcode == MOpcode::Mul) {
     return "mul";
+  } else if (opcode == MOpcode::Mulh) {
+    return "mulh";
+  } else if (opcode == MOpcode::Mulhu) {
+    return "mulhu";
   } else if (opcode == MOpcode::Div) {
     return "div";
   } else if (opcode == MOpcode::Divu) {

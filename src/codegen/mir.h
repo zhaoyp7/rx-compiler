@@ -14,7 +14,7 @@ enum class MOpcode {
   Invalid,
   LoadImm, Copy, FrameAddr,
   Load8, Load32, Store8, Store32,
-  Add, Sub, Mul, Div, Divu, Rem, Remu,
+  Add, Sub, Mul, Mulh, Mulhu, Div, Divu, Rem, Remu,
   And, Or, Xor, Sll, Srl, Sra, Slt, Sltu,
   AggregateCopy, Call,
   Jump, Branch, Return, Unreachable

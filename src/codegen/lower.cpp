@@ -38,6 +38,60 @@ MOpcode selectBinaryOpcode(const std::string &op) {
   }
   return MOpcode::Invalid;
 }
+struct DivisionMagic {
+  std::uint32_t multiplier;
+  int shift;
+  bool needsAdd;
+};
+int floorLog2(std::uint32_t value) {
+  int shift = 0;
+  while (value > 1) {
+    value >>= 1;
+    ++shift;
+  }
+  return shift;
+}
+std::int64_t signedWord(std::uint32_t bits) {
+  std::int64_t value = bits;
+  if ((bits & 0x80000000u) != 0) {
+    value -= ((std::int64_t)1 << 32);
+  }
+  return value;
+}
+DivisionMagic computeUnsignedMagic(std::uint32_t divisor) {
+  int shift = floorLog2(divisor);
+  std::uint64_t scaled = ((std::uint64_t)1 << (32 + shift));
+  std::uint64_t quotient = scaled / divisor;
+  std::uint64_t remainder = scaled % divisor;
+  bool needsAdd = (divisor - remainder >= ((std::uint64_t)1 << shift));
+  if (needsAdd) {
+    quotient = 2 * quotient + ((2 * remainder >= divisor) ? 1 : 0);
+  }
+  return DivisionMagic{(std::uint32_t)(quotient + 1), shift, needsAdd};
+}
+DivisionMagic computeSignedMagic(std::uint32_t magnitude) {
+  int shift = floorLog2(magnitude);
+  std::uint64_t scaled = ((std::uint64_t)1 << (31 + shift));
+  std::uint64_t quotient = scaled / magnitude;
+  std::uint64_t remainder = scaled % magnitude;
+  bool needsAdd = (magnitude - remainder >= ((std::uint64_t)1 << shift));
+  if (needsAdd) {
+    quotient = 2 * quotient + ((2 * remainder >= magnitude) ? 1 : 0);
+  } else {
+    shift--;
+  }
+  return DivisionMagic{(std::uint32_t)(quotient + 1), shift, needsAdd};
+}
+void appendBinary(MOpcode opcode, VReg result, VReg lhs, VReg rhs,
+                  MBasicBlock &block) {
+  MInstruction machine;
+  machine.opcode = opcode;
+  machine.result = result;
+  machine.operands.push_back(MOperand{MOperandKind::VReg, lhs});
+  machine.operands.push_back(MOperand{MOperandKind::VReg, rhs});
+  block.instructions.push_back(machine);
+}
+
 } // namespace
 MirLowerer::MirLowerer(CgTypeArena &arena, TypeParser &parser,
                        LayoutComputer &layouts)
@@ -376,15 +430,15 @@ bool MirLowerer::lowerBinary(const ir::Instruction &instruction,
   if (!lhsDecoded.ok || !rhsDecoded.ok) {
     return false;
   }
+  VReg result = context.valueRegs[instruction.result];
+  if (tryLowerConstDivRem(opcode, type, lhsDecoded.value, rhsDecoded.value,
+                         result, context, block)) {
+    return true;
+  }
   VReg lhs, rhs;
   materialize(lhsDecoded.value, context, block, lhs);
   materialize(rhsDecoded.value, context, block, rhs);
-  MInstruction machine;
-  machine.opcode = opcode;
-  machine.result = context.valueRegs[instruction.result];
-  machine.operands.push_back(MOperand{MOperandKind::VReg, lhs});
-  machine.operands.push_back(MOperand{MOperandKind::VReg, rhs});
-  block.instructions.push_back(machine);
+  appendBinary(opcode, result, lhs, rhs, block);
   return true;
 }
 bool MirLowerer::lowerCompare(const ir::Instruction &instruction,
@@ -765,6 +819,134 @@ bool MirLowerer::lowerCall(const ir::Instruction &instruction,
     return true;
   }
   return true;
+}
+
+bool MirLowerer::tryLowerConstDivRem(MOpcode opcode, CgTypeId type,
+                                    const DecodedOperand &lhs,
+                                    const DecodedOperand &rhs, VReg result,
+                                    FunctionContext &context, MBasicBlock &block) {
+  if ((opcode != MOpcode::Div && opcode != MOpcode::Divu &&
+       opcode != MOpcode::Rem && opcode != MOpcode::Remu) ||
+      type != arena.getInteger(32) || rhs.kind != OperandKind::Integer ||
+      rhs.bits == 0) {
+    return false;
+  }
+  bool isSigned = (opcode == MOpcode::Div || opcode == MOpcode::Rem);
+  bool wantsRemainder = (opcode == MOpcode::Rem || opcode == MOpcode::Remu);
+  std::int64_t divisor = (isSigned ? signedWord(rhs.bits) : rhs.bits);
+  bool negative = (divisor < 0);
+  std::uint32_t magnitude = (std::uint32_t)(negative ? -divisor : divisor);
+  if (magnitude == 1 && wantsRemainder) {
+    MInstruction zero;
+    zero.opcode = MOpcode::LoadImm;
+    zero.result = result;
+    zero.operands.push_back(MOperand{MOperandKind::Immediate, 0, 0});
+    block.instructions.push_back(zero);
+    return true;
+  }
+  VReg dividend;
+  materialize(lhs, context, block, dividend);
+  if (magnitude == 1) {
+    if (negative) {
+      VReg zero = materializeWord(0, context, block);
+      appendBinary(MOpcode::Sub, result, zero, dividend, block);
+    } else {
+      MInstruction copy;
+      copy.opcode = MOpcode::Copy;
+      copy.result = result;
+      copy.operands.push_back(MOperand{MOperandKind::VReg, dividend});
+      block.instructions.push_back(copy);
+    }
+    return true;
+  }
+  bool powerOfTwo = ((magnitude & (magnitude - 1)) == 0);
+  if (!isSigned && powerOfTwo) {
+    if (wantsRemainder) {
+      VReg mask = materializeWord(magnitude - 1, context, block);
+      appendBinary(MOpcode::And, result, dividend, mask, block);
+    } else {
+      VReg shift = materializeWord(floorLog2(magnitude), context, block);
+      appendBinary(MOpcode::Srl, result, dividend, shift, block);
+    }
+    return true;
+  }
+  VReg quotient = result;
+  if (wantsRemainder || negative) {
+    quotient = createVReg(context.function, type, arena);
+  }
+  if (powerOfTwo) {
+    VReg shift = materializeWord(floorLog2(magnitude), context, block);
+    VReg signShift = materializeWord(31, context, block);
+    VReg sign = appendWordBinary(MOpcode::Sra, dividend, signShift, context, block);
+    VReg mask = materializeWord(magnitude - 1, context, block);
+    VReg bias = appendWordBinary(MOpcode::And, sign, mask, context, block);
+    VReg adjusted = appendWordBinary(MOpcode::Add, dividend, bias, context, block);
+    appendBinary(MOpcode::Sra, quotient, adjusted, shift, block);
+    if (wantsRemainder) {
+      VReg product = appendWordBinary(MOpcode::Sll, quotient, shift, context, block);
+      appendBinary(MOpcode::Sub, result, dividend, product, block);
+      return true;
+    }
+  } else if (isSigned) {
+    emitSignedMagicQuotient(dividend, magnitude, quotient, context, block);
+  } else {
+    emitUnsignedMagicQuotient(dividend, magnitude, quotient, context, block);
+  }
+  if (wantsRemainder) {
+    VReg factor = materializeWord(magnitude, context, block);
+    VReg product = appendWordBinary(MOpcode::Mul, quotient, factor, context, block);
+    appendBinary(MOpcode::Sub, result, dividend, product, block);
+  } else if (negative) {
+    VReg zero = materializeWord(0, context, block);
+    appendBinary(MOpcode::Sub, result, zero, quotient, block);
+  }
+  return true;
+}
+VReg MirLowerer::materializeWord(std::uint32_t bits, FunctionContext &context,MBasicBlock &block) {
+  DecodedOperand tmp;
+  tmp.type = arena.getInteger(32);
+  tmp.kind = OperandKind::Integer;
+  tmp.bits = bits;
+  VReg result;
+  materialize(tmp, context, block, result);
+  return result;
+}
+VReg MirLowerer::appendWordBinary(MOpcode opcode, VReg lhs, VReg rhs,FunctionContext &context, MBasicBlock &block) {
+  VReg res = createVReg(context.function, arena.getInteger(32), arena);
+  appendBinary(opcode, res, lhs, rhs, block);
+  return res;
+}
+void MirLowerer::emitUnsignedMagicQuotient(VReg dividend, std::uint32_t divisor,
+                                          VReg result, FunctionContext &context,
+                                          MBasicBlock &block) {
+  DivisionMagic magic = computeUnsignedMagic(divisor);
+  VReg multiplier = materializeWord(magic.multiplier, context, block);
+  VReg high = appendWordBinary(MOpcode::Mulhu, dividend, multiplier, context, block);
+  if (magic.needsAdd) {
+    VReg difference = appendWordBinary(MOpcode::Sub, dividend, high, context, block);
+    VReg one = materializeWord(1, context, block);
+    VReg half = appendWordBinary(MOpcode::Srl, difference, one, context, block);
+    high = appendWordBinary(MOpcode::Add, high, half, context, block);
+  }
+  VReg shift = materializeWord(magic.shift, context, block);
+  appendBinary(MOpcode::Srl, result, high, shift, block);
+}
+void MirLowerer::emitSignedMagicQuotient(VReg dividend, std::uint32_t magnitude,
+                                        VReg result, FunctionContext &context,
+                                        MBasicBlock &block) {
+  DivisionMagic magic = computeSignedMagic(magnitude);
+  VReg multiplier = materializeWord(magic.multiplier, context, block);
+  VReg quotient = appendWordBinary(MOpcode::Mulh, dividend, multiplier, context, block);
+  if (magic.needsAdd) {
+    quotient = appendWordBinary(MOpcode::Add, quotient, dividend, context, block);
+  }
+  if (magic.shift != 0) {
+    VReg shift = materializeWord(magic.shift, context, block);
+    quotient = appendWordBinary(MOpcode::Sra, quotient, shift, context, block);
+  }
+  VReg signShift = materializeWord(31, context, block);
+  VReg correction = appendWordBinary(MOpcode::Srl, quotient, signShift, context, block);
+  appendBinary(MOpcode::Add, result, quotient, correction, block);
 }
 
 } // namespace rx::codegen

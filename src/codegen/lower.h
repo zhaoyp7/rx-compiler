@@ -45,6 +45,21 @@ private:
   bool appendAggregateCopy(VReg destination, VReg source, CgTypeId type,
                            FunctionContext &context, MBasicBlock &block);
 
+  bool tryLowerConstDivRem(MOpcode opcode, CgTypeId type,
+                           const DecodedOperand &lhs, const DecodedOperand &rhs,
+                           VReg result, FunctionContext &context,
+                           MBasicBlock &block);
+  VReg materializeWord(std::uint32_t bits, FunctionContext &context,
+                       MBasicBlock &block);
+  VReg appendWordBinary(MOpcode opcode, VReg lhs, VReg rhs,
+                        FunctionContext &context, MBasicBlock &block);
+  void emitUnsignedMagicQuotient(VReg dividend, std::uint32_t divisor,
+                                 VReg result, FunctionContext &context,
+                                 MBasicBlock &block);
+  void emitSignedMagicQuotient(VReg dividend, std::uint32_t magnitude,
+                               VReg result, FunctionContext &context,
+                               MBasicBlock &block);
+
   CgTypeArena &arena;
   TypeParser &parser;
   LayoutComputer &layouts;
