@@ -575,6 +575,192 @@ void eliminateDeadCode(Function &function) {
   }
 }
 
+struct TailCallSite {
+  int block;
+  int suffixSize;
+};
+struct TailParameter {
+  std::string name;
+  std::string type;
+  std::string storageType;
+  std::string slot;
+  std::string value;
+};
+bool canReuseTailFrame(const Function &function, const ScalarSlots &slots) {
+  if (function.returnType != "i32" && function.returnType != "i1") {
+    return false;
+  }
+  for (const auto &param : function.params) {
+    if (param.type != "i32" && param.type != "i1") {
+      return false;
+    }
+  }
+  for (const auto &inst : function.blocks.front().insts) {
+    if (inst.kind == Instruction::Kind::ALLOCA) {
+      if (slots.find(inst.result) == slots.end()) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+std::string findTailReturnSlot(const BasicBlock &block, const ScalarSlots &slots, const std::string &returnType) {
+  if (block.insts.size() != 2) {
+    return "";
+  }
+  const auto &load = block.insts[0];
+  const auto &ret = block.insts[1];
+  if (load.kind != Instruction::Kind::LOAD || load.type != returnType) {
+    return "";
+  }
+  if (ret.kind != Instruction::Kind::RET || ret.operands[0] != load.result) {
+    return "";
+  }
+  auto it = slots.find(load.operands[0]);
+  return (it == slots.end() ? "" : *it);
+}
+std::vector<TailCallSite> findTailCallSites(const Function &function, const ScalarSlots &slots) {
+  std::unordered_map<std::string, std::string> returnSlots;
+  for (const auto &block : function.blocks) {
+    std::string slot = findTailReturnSlot(block, slots, function.returnType);
+    if (slot != "") {
+      returnSlots[block.label] = slot;
+    }
+  }
+  std::vector<TailCallSite> sites;
+  for (int b = 0; b < (int) function.blocks.size(); b++) {
+    const auto &insts = function.blocks[b].insts;
+    if (insts.size() < 2) {
+      continue;
+    }
+    const auto &last = insts.back();
+    const auto &previous = insts[insts.size() - 2];
+    if (previous.kind == Instruction::Kind::CALL && previous.op == function.name &&
+        last.kind == Instruction::Kind::RET && last.operands[0] == previous.result) {
+      sites.push_back(TailCallSite{b, 2});
+      continue;
+    }
+    if (insts.size() < 3 || last.kind != Instruction::Kind::BR || last.operands.size() != 1) {
+      continue;
+    }
+    auto returnSlot = returnSlots.find(last.operands[0]);
+    if (returnSlot == returnSlots.end()) {
+      continue;
+    }
+    const auto &call = insts[insts.size() - 3];
+    const auto &store = previous;
+    if (call.kind == Instruction::Kind::CALL && call.op == function.name &&
+        store.kind == Instruction::Kind::STORE && store.type == function.returnType &&
+        store.operands[0] == call.result && store.operands[1] == returnSlot->second) {
+      sites.push_back(TailCallSite{b, 3});
+    }
+  }
+  return sites;
+}
+void replaceTailParameterUses(Function &function, const std::vector<TailParameter> &parameters) {
+  std::unordered_map<std::string, std::string> replacements;
+  for (const auto &parameter : parameters) {
+    replacements[parameter.name] = parameter.value;
+  }
+  for (auto &block : function.blocks) {
+    for (auto &inst : block.insts) {
+      for (int i = 0; i < (int)inst.operands.size(); i++) {
+        auto &operand = inst.operands[i];
+        int st = valueStart(inst, i);
+        if (st == -1) {
+          continue;
+        }
+        std::string token = operand.substr(st);
+        auto it = replacements.find(token);
+        if (it != replacements.end()) {
+          operand.replace(st, operand.size() - st, it->second);
+        }
+      }
+    }
+  }
+}
+void appendTailParameterStore(BasicBlock &block, const TailParameter &parameter, const std::string &value, const std::string &castResult) {
+  std::string storedValue = value;
+  if (parameter.type == "i1") {
+    block.insts.push_back(Instruction{Instruction::Kind::CAST, castResult, parameter.type, "zext", {value, parameter.storageType}});
+    storedValue = castResult;
+  }
+  block.insts.push_back(Instruction{Instruction::Kind::STORE, "", parameter.storageType, "", {storedValue, parameter.slot}});
+}
+BasicBlock prepareTailEntry(Function &function, const std::vector<TailParameter> &parameters) {
+  auto &oldEntry = function.blocks.front();
+  BasicBlock newEntry{"tre.entry", {}};
+  std::vector<Instruction> body;
+  for (auto &inst : oldEntry.insts) {
+    if (inst.kind == Instruction::Kind::ALLOCA) {
+      newEntry.insts.push_back(std::move(inst));
+    } else {
+      body.push_back(std::move(inst));
+    }
+  }
+  for (int i = 0; i < (int) parameters.size(); i++) {
+    const auto &param = parameters[i];
+    newEntry.insts.push_back(Instruction{Instruction::Kind::ALLOCA, param.slot, param.storageType, "", {}});
+    appendTailParameterStore(newEntry, param, param.name, "%tre.init." + std::to_string(i));
+  }
+  newEntry.insts.push_back(Instruction{Instruction::Kind::BR, "", "", "", {oldEntry.label}});
+  oldEntry.insts.clear();
+  for (int i = 0; i < (int) parameters.size(); i++) {
+    const auto &param = parameters[i];
+    if (param.type == "i32") {
+      oldEntry.insts.push_back(Instruction{Instruction::Kind::LOAD, param.value, param.storageType, "", {param.slot}});
+    } else {
+      std::string loaded = "%tre.byte." + std::to_string(i);
+      oldEntry.insts.push_back(Instruction{Instruction::Kind::LOAD, loaded, param.storageType, "", {param.slot}});
+      oldEntry.insts.push_back(Instruction{Instruction::Kind::CAST, param.value, param.storageType, "trunc", {loaded, param.type}});
+    }
+  }
+  for (auto &inst : body) {
+    oldEntry.insts.push_back(std::move(inst));
+  }
+  return newEntry;
+}
+void rewriteTailCall(Function &function, const TailCallSite &site, const std::vector<TailParameter> &parameters) {
+  auto &block = function.blocks[site.block];
+  auto callIndex = block.insts.size() - site.suffixSize;
+  const auto &call = block.insts[callIndex];
+  std::vector<std::string> args;
+  for (int i = 0; i < (int) call.operands.size(); i++) {
+    int st = valueStart(call, i);
+    args.push_back(call.operands[i].substr(st));
+  }
+  block.insts.resize(callIndex);
+  for (int i = 0; i < (int) args.size(); i++) {
+    appendTailParameterStore(block, parameters[i], args[i], "%tre.arg." + std::to_string(site.block) + '.' + std::to_string(i));
+  }
+  block.insts.push_back(Instruction{Instruction::Kind::BR, "", "", "", {function.blocks.front().label}});
+}
+bool eliminateSelfTailRecursion(Function &function) {
+  ScalarSlots slots = collectScalarSlots(function);
+  if (!canReuseTailFrame(function, slots)) {
+    return false;
+  }
+  std::vector<TailCallSite> sites = findTailCallSites(function, slots);
+  if (sites.empty()) {
+    return false;
+  }
+  std::vector<TailParameter> parameters(function.params.size());
+  for (int i = 0; i < (int) function.params.size(); i++) {
+    parameters[i].name = "%" + function.params[i].name;
+    parameters[i].type = function.params[i].type;
+    parameters[i].slot = "%tre.slot." + std::to_string(i);
+    parameters[i].value = "%tre.value." + std::to_string(i);
+    parameters[i].storageType = (function.params[i].type == "i1" ? "i8" : "i32");
+  }
+  replaceTailParameterUses(function, parameters);
+  BasicBlock entry = prepareTailEntry(function, parameters);
+  for (const auto &site : sites) {
+    rewriteTailCall(function, site, parameters);
+  }
+  function.blocks.insert(function.blocks.begin(), std::move(entry));
+  return true;
+}
+
 } // namespace
 
 void optimizeModule(Module &module) {
@@ -582,6 +768,9 @@ void optimizeModule(Module &module) {
     if (!function.isDeclaration) {
       propagateConstants(function);
       eliminateDeadCode(function);
+      if (eliminateSelfTailRecursion(function)) {
+        eliminateDeadCode(function);
+      }
     }
   }
 }

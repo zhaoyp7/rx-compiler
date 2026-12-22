@@ -1,9 +1,9 @@
 # Rx 编译器性能优化结果记录
 
-`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div` 为 2026-12-22。五轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
+`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div` 和 `tail-recursion-elim` 为 2026-12-22。六轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
 
 每个测试点的得分为 **标准 Rust 参考程序的官方 baseline cycles ÷ 该测试点总 cycles**，保留六位小数。
-B0–O3 的总 cycles 和逐题得分来自 OJ。O4 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
+B0–O3 的总 cycles 和逐题得分来自 OJ。O4 和 O5 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
 
 总得分与 13 个测试点得分的几何平均数一致：`exp(sum(ln(得分)) / 13)`。
 
@@ -16,6 +16,7 @@ B0–O3 的总 cycles 和逐题得分来自 OJ。O4 的总 cycles 为本地 REIM
 | O2 `const-prop`（常量传播与分支折叠） | `76c39bd` | 139,863,447,091 | 71.43% | 0.077212 | OJ |
 | O3 `dead-code-elim`（死代码消除） | `5df06a9` | 138,052,793,487 | 71.80% | 0.078509 | OJ |
 | O4 `const-div`（常量除法与取余） | 基于 `9362f5d` 的工作区 | 138,036,992,520 | 71.81% | 0.078514 | 本地 REIMU，得分折算 |
+| O5 `tail-recursion-elim`（自尾递归转循环） | 基于 `fc9e9f3` 的工作区 | 138,036,992,520 | 71.81% | 0.078514 | 本地 REIMU，得分折算 |
 
 按用户确认，`0efeab5` 与已测全栈模式结果相同，B0 沿用现有数值；未重新运行该历史版本。
 
@@ -143,3 +144,13 @@ O4 在 MIR lowering 时处理已知的 32 位除数。除以 `±1` 用复制或�
 | scalar-optimization | 81,687 | 3,875,004,275 | 4,650,004,251 | 8,525,090,213 | 72,606,149 | 0.008517 |
 
 本地逐输入日志为 `target/tests/run-ixwswruu/optimization-cycles.json`。
+
+## 7. O5 `tail-recursion-elim`（自尾递归转循环）
+
+O5 识别调用自身后直接返回结果的路径，也支持通过一个 `if` 合流槽原样返回的情况。它把已经算好的实参写进参数槽，再跳回循环头。局部槽只分配一次，局部变量仍随每轮执行重新初始化。
+
+本地实测共 **138,036,992,520 cycles**，折算总得分 **0.078514**，与 O4 持平。13 个程序的汇编逐字节相同，39 组输入的 cycles 也全部相同。检查 IR 找到 9 处直接自调用，每一处在调用返回后仍需执行计算、分支或内存操作，因此本轮 O5 命中 **0 处**。
+
+单独验证的 `count` 自尾递归用例在 REIMU 的 **64 KiB 栈**限制下完成了 **100 万次迭代**，输出 `1000000`，函数体内的自调用已改成回跳。
+
+本地逐输入日志为 `target/tests/run-jnu2qk_a/optimization-cycles.json`。逐题 cycles 和折算得分与 O4 表格一致。
