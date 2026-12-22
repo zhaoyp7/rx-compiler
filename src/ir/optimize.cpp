@@ -338,7 +338,6 @@ Fact evaluateScalar(const Instruction &inst, const Facts &values) {
   }
 }
 
-
 struct InstructionPosition {
   int block;
   int inst;
@@ -355,7 +354,8 @@ std::vector<std::vector<int>> buildSuccessors(const Function &function) {
   }
   return successors;
 }
-std::vector<bool> findReachableBlocks(const std::vector<std::vector<int>> &successors) {
+std::vector<bool>
+findReachableBlocks(const std::vector<std::vector<int>> &successors) {
   std::vector<bool> reachable(successors.size());
   for (int i = 0; i < reachable.size(); i++) {
     reachable[i] = false;
@@ -466,7 +466,8 @@ void propagateConstants(Function &function) {
 bool isDceRoot(const Instruction &inst, const ScalarSlots &slots) {
   if (inst.isTerminator()) {
     return true;
-  } else if (inst.kind == Instruction::Kind::CALL || inst.kind == Instruction::Kind::STORE) {
+  } else if (inst.kind == Instruction::Kind::CALL ||
+             inst.kind == Instruction::Kind::STORE) {
     return true;
   } else if (inst.kind == Instruction::Kind::LOAD) {
     return (slots.find(inst.operands[0]) == slots.end());
@@ -477,7 +478,7 @@ void removeUnreachableBlocks(Function &function) {
   auto successors = buildSuccessors(function);
   auto reachable = findReachableBlocks(successors);
   std::vector<BasicBlock> ans;
-  for (int i = 0; i < (int) function.blocks.size(); i++) {
+  for (int i = 0; i < (int)function.blocks.size(); i++) {
     if (reachable[i]) {
       ans.push_back(std::move(function.blocks[i]));
     }
@@ -489,8 +490,8 @@ bool removeUnusedInstructions(Function &function, const ScalarSlots &slots) {
   std::unordered_map<std::string, InstructionPosition> definitions;
   std::vector<std::vector<bool>> live(function.blocks.size());
   std::vector<InstructionPosition> pending;
-  for (int b = 0; b < (int) function.blocks.size(); b++) {
-    for (int i = 0; i < (int) function.blocks[b].insts.size(); i++) {
+  for (int b = 0; b < (int)function.blocks.size(); b++) {
+    for (int i = 0; i < (int)function.blocks[b].insts.size(); i++) {
       live[b].push_back(false);
       const auto &inst = function.blocks[b].insts[i];
       if (inst.result != "") {
@@ -506,7 +507,7 @@ bool removeUnusedInstructions(Function &function, const ScalarSlots &slots) {
     InstructionPosition pos = pending.back();
     pending.pop_back();
     const Instruction &inst = function.blocks[pos.block].insts[pos.inst];
-    for (int i = 0; i < (int) inst.operands.size(); i++) {
+    for (int i = 0; i < (int)inst.operands.size(); i++) {
       int st = valueStart(inst, i);
       if (st == -1) {
         continue;
@@ -522,9 +523,9 @@ bool removeUnusedInstructions(Function &function, const ScalarSlots &slots) {
       }
     }
   }
-  for (int b = 0; b < (int) function.blocks.size(); b++) {
+  for (int b = 0; b < (int)function.blocks.size(); b++) {
     std::vector<Instruction> kept;
-    for (int i = 0; i < (int) live[b].size(); i++) {
+    for (int i = 0; i < (int)live[b].size(); i++) {
       if (live[b][i]) {
         kept.push_back(function.blocks[b].insts[i]);
       }
@@ -547,13 +548,14 @@ bool removeUnreadSlotStores(Function &function, const ScalarSlots &slots) {
       }
     }
   }
-  for (int b = 0; b < (int) function.blocks.size(); b++) {
+  for (int b = 0; b < (int)function.blocks.size(); b++) {
     std::vector<Instruction> kept;
-    for (int i = 0; i < (int) function.blocks[b].insts.size(); i++) {
+    for (int i = 0; i < (int)function.blocks[b].insts.size(); i++) {
       const auto &inst = function.blocks[b].insts[i];
       if (inst.kind == Instruction::Kind::STORE) {
         std::string addr = inst.operands[1];
-        if (slots.find(addr) != slots.end() && readSlots.find(addr) == readSlots.end()) {
+        if (slots.find(addr) != slots.end() &&
+            readSlots.find(addr) == readSlots.end()) {
           continue;
         }
       }
@@ -604,7 +606,9 @@ bool canReuseTailFrame(const Function &function, const ScalarSlots &slots) {
   }
   return true;
 }
-std::string findTailReturnSlot(const BasicBlock &block, const ScalarSlots &slots, const std::string &returnType) {
+std::string findTailReturnSlot(const BasicBlock &block,
+                               const ScalarSlots &slots,
+                               const std::string &returnType) {
   if (block.insts.size() != 2) {
     return "";
   }
@@ -619,7 +623,8 @@ std::string findTailReturnSlot(const BasicBlock &block, const ScalarSlots &slots
   auto it = slots.find(load.operands[0]);
   return (it == slots.end() ? "" : *it);
 }
-std::vector<TailCallSite> findTailCallSites(const Function &function, const ScalarSlots &slots) {
+std::vector<TailCallSite> findTailCallSites(const Function &function,
+                                            const ScalarSlots &slots) {
   std::unordered_map<std::string, std::string> returnSlots;
   for (const auto &block : function.blocks) {
     std::string slot = findTailReturnSlot(block, slots, function.returnType);
@@ -628,19 +633,21 @@ std::vector<TailCallSite> findTailCallSites(const Function &function, const Scal
     }
   }
   std::vector<TailCallSite> sites;
-  for (int b = 0; b < (int) function.blocks.size(); b++) {
+  for (int b = 0; b < (int)function.blocks.size(); b++) {
     const auto &insts = function.blocks[b].insts;
     if (insts.size() < 2) {
       continue;
     }
     const auto &last = insts.back();
     const auto &previous = insts[insts.size() - 2];
-    if (previous.kind == Instruction::Kind::CALL && previous.op == function.name &&
-        last.kind == Instruction::Kind::RET && last.operands[0] == previous.result) {
+    if (previous.kind == Instruction::Kind::CALL &&
+        previous.op == function.name && last.kind == Instruction::Kind::RET &&
+        last.operands[0] == previous.result) {
       sites.push_back(TailCallSite{b, 2});
       continue;
     }
-    if (insts.size() < 3 || last.kind != Instruction::Kind::BR || last.operands.size() != 1) {
+    if (insts.size() < 3 || last.kind != Instruction::Kind::BR ||
+        last.operands.size() != 1) {
       continue;
     }
     auto returnSlot = returnSlots.find(last.operands[0]);
@@ -650,14 +657,16 @@ std::vector<TailCallSite> findTailCallSites(const Function &function, const Scal
     const auto &call = insts[insts.size() - 3];
     const auto &store = previous;
     if (call.kind == Instruction::Kind::CALL && call.op == function.name &&
-        store.kind == Instruction::Kind::STORE && store.type == function.returnType &&
-        store.operands[0] == call.result && store.operands[1] == returnSlot->second) {
+        store.kind == Instruction::Kind::STORE &&
+        store.type == function.returnType && store.operands[0] == call.result &&
+        store.operands[1] == returnSlot->second) {
       sites.push_back(TailCallSite{b, 3});
     }
   }
   return sites;
 }
-void replaceTailParameterUses(Function &function, const std::vector<TailParameter> &parameters) {
+void replaceTailParameterUses(Function &function,
+                              const std::vector<TailParameter> &parameters) {
   std::unordered_map<std::string, std::string> replacements;
   for (const auto &parameter : parameters) {
     replacements[parameter.name] = parameter.value;
@@ -679,15 +688,26 @@ void replaceTailParameterUses(Function &function, const std::vector<TailParamete
     }
   }
 }
-void appendTailParameterStore(BasicBlock &block, const TailParameter &parameter, const std::string &value, const std::string &castResult) {
+void appendTailParameterStore(BasicBlock &block, const TailParameter &parameter,
+                              const std::string &value,
+                              const std::string &castResult) {
   std::string storedValue = value;
   if (parameter.type == "i1") {
-    block.insts.push_back(Instruction{Instruction::Kind::CAST, castResult, parameter.type, "zext", {value, parameter.storageType}});
+    block.insts.push_back(Instruction{Instruction::Kind::CAST,
+                                      castResult,
+                                      parameter.type,
+                                      "zext",
+                                      {value, parameter.storageType}});
     storedValue = castResult;
   }
-  block.insts.push_back(Instruction{Instruction::Kind::STORE, "", parameter.storageType, "", {storedValue, parameter.slot}});
+  block.insts.push_back(Instruction{Instruction::Kind::STORE,
+                                    "",
+                                    parameter.storageType,
+                                    "",
+                                    {storedValue, parameter.slot}});
 }
-BasicBlock prepareTailEntry(Function &function, const std::vector<TailParameter> &parameters) {
+BasicBlock prepareTailEntry(Function &function,
+                            const std::vector<TailParameter> &parameters) {
   auto &oldEntry = function.blocks.front();
   BasicBlock newEntry{"tre.entry", {}};
   std::vector<Instruction> body;
@@ -698,21 +718,36 @@ BasicBlock prepareTailEntry(Function &function, const std::vector<TailParameter>
       body.push_back(std::move(inst));
     }
   }
-  for (int i = 0; i < (int) parameters.size(); i++) {
+  for (int i = 0; i < (int)parameters.size(); i++) {
     const auto &param = parameters[i];
-    newEntry.insts.push_back(Instruction{Instruction::Kind::ALLOCA, param.slot, param.storageType, "", {}});
-    appendTailParameterStore(newEntry, param, param.name, "%tre.init." + std::to_string(i));
+    newEntry.insts.push_back(Instruction{
+        Instruction::Kind::ALLOCA, param.slot, param.storageType, "", {}});
+    appendTailParameterStore(newEntry, param, param.name,
+                             "%tre.init." + std::to_string(i));
   }
-  newEntry.insts.push_back(Instruction{Instruction::Kind::BR, "", "", "", {oldEntry.label}});
+  newEntry.insts.push_back(
+      Instruction{Instruction::Kind::BR, "", "", "", {oldEntry.label}});
   oldEntry.insts.clear();
-  for (int i = 0; i < (int) parameters.size(); i++) {
+  for (int i = 0; i < (int)parameters.size(); i++) {
     const auto &param = parameters[i];
     if (param.type == "i32") {
-      oldEntry.insts.push_back(Instruction{Instruction::Kind::LOAD, param.value, param.storageType, "", {param.slot}});
+      oldEntry.insts.push_back(Instruction{Instruction::Kind::LOAD,
+                                           param.value,
+                                           param.storageType,
+                                           "",
+                                           {param.slot}});
     } else {
       std::string loaded = "%tre.byte." + std::to_string(i);
-      oldEntry.insts.push_back(Instruction{Instruction::Kind::LOAD, loaded, param.storageType, "", {param.slot}});
-      oldEntry.insts.push_back(Instruction{Instruction::Kind::CAST, param.value, param.storageType, "trunc", {loaded, param.type}});
+      oldEntry.insts.push_back(Instruction{Instruction::Kind::LOAD,
+                                           loaded,
+                                           param.storageType,
+                                           "",
+                                           {param.slot}});
+      oldEntry.insts.push_back(Instruction{Instruction::Kind::CAST,
+                                           param.value,
+                                           param.storageType,
+                                           "trunc",
+                                           {loaded, param.type}});
     }
   }
   for (auto &inst : body) {
@@ -720,20 +755,24 @@ BasicBlock prepareTailEntry(Function &function, const std::vector<TailParameter>
   }
   return newEntry;
 }
-void rewriteTailCall(Function &function, const TailCallSite &site, const std::vector<TailParameter> &parameters) {
+void rewriteTailCall(Function &function, const TailCallSite &site,
+                     const std::vector<TailParameter> &parameters) {
   auto &block = function.blocks[site.block];
   auto callIndex = block.insts.size() - site.suffixSize;
   const auto &call = block.insts[callIndex];
   std::vector<std::string> args;
-  for (int i = 0; i < (int) call.operands.size(); i++) {
+  for (int i = 0; i < (int)call.operands.size(); i++) {
     int st = valueStart(call, i);
     args.push_back(call.operands[i].substr(st));
   }
   block.insts.resize(callIndex);
-  for (int i = 0; i < (int) args.size(); i++) {
-    appendTailParameterStore(block, parameters[i], args[i], "%tre.arg." + std::to_string(site.block) + '.' + std::to_string(i));
+  for (int i = 0; i < (int)args.size(); i++) {
+    appendTailParameterStore(block, parameters[i], args[i],
+                             "%tre.arg." + std::to_string(site.block) + '.' +
+                                 std::to_string(i));
   }
-  block.insts.push_back(Instruction{Instruction::Kind::BR, "", "", "", {function.blocks.front().label}});
+  block.insts.push_back(Instruction{
+      Instruction::Kind::BR, "", "", "", {function.blocks.front().label}});
 }
 bool eliminateSelfTailRecursion(Function &function) {
   ScalarSlots slots = collectScalarSlots(function);
@@ -745,12 +784,13 @@ bool eliminateSelfTailRecursion(Function &function) {
     return false;
   }
   std::vector<TailParameter> parameters(function.params.size());
-  for (int i = 0; i < (int) function.params.size(); i++) {
+  for (int i = 0; i < (int)function.params.size(); i++) {
     parameters[i].name = "%" + function.params[i].name;
     parameters[i].type = function.params[i].type;
     parameters[i].slot = "%tre.slot." + std::to_string(i);
     parameters[i].value = "%tre.value." + std::to_string(i);
-    parameters[i].storageType = (function.params[i].type == "i1" ? "i8" : "i32");
+    parameters[i].storageType =
+        (function.params[i].type == "i1" ? "i8" : "i32");
   }
   replaceTailParameterUses(function, parameters);
   BasicBlock entry = prepareTailEntry(function, parameters);
@@ -758,6 +798,163 @@ bool eliminateSelfTailRecursion(Function &function) {
     rewriteTailCall(function, site, parameters);
   }
   function.blocks.insert(function.blocks.begin(), std::move(entry));
+  return true;
+}
+
+using InlineValues = std::unordered_map<std::string, std::string>;
+using InlineCandidates = std::unordered_map<std::string, const Function *>;
+bool isInlineCandidate(const Function &function) {
+  const int limit = 32;
+  if (function.isDeclaration || function.blocks.size() != 1) {
+    return false;
+  }
+  const auto &insts = function.blocks.front().insts;
+  if (insts.back().kind != Instruction::Kind::RET || insts.size() - 1 > limit) {
+    return false;
+  }
+  if (integerWidth(function.returnType) == 0 && function.returnType != "void") {
+    return false;
+  }
+  for (const auto &param : function.params) {
+    if (integerWidth(param.type) == 0 && param.type != "ptr") {
+      return false;
+    }
+  }
+  std::vector<std::string> allocas;
+  for (const auto &inst : insts) {
+    if ((inst.kind == Instruction::Kind::LOAD || inst.kind == Instruction::Kind::STORE) && integerWidth(inst.type) == 0 && inst.type != "ptr") {
+      return false;
+    } else if (inst.kind == Instruction::Kind::CALL) {
+      return false;
+    } else if (inst.kind == Instruction::Kind::ALLOCA) {
+      allocas.push_back(inst.result);
+    }
+  }
+  if (!allocas.empty()) {
+    ScalarSlots slots = collectScalarSlots(function);
+    for (const auto &name : allocas) {
+      if (slots.find(name) == slots.end()) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+InlineCandidates collectInlineCandidates(const Module &module) {
+  InlineCandidates candidates;
+  for (const auto &function : module.getFunctions()) {
+    if (isInlineCandidate(function)) {
+      candidates[function.name] = &function;
+    }
+  }
+  return candidates;
+}
+void replaceInlineUses(Instruction &inst, const InlineValues &values) {
+  for (int i = 0; i < (int) inst.operands.size(); i++) {
+    int st = valueStart(inst, i);
+    if (st == -1) {
+      continue;
+    }
+    auto &operand = inst.operands[i];
+    auto it = values.find(operand.substr(st));
+    if (it != values.end()) {
+      operand.replace(st, operand.size() - st, it->second);
+    }
+  }
+}
+std::string resolveInlineResult(std::string value, InlineValues &returnedValues) {
+  std::vector<std::string> path;
+  auto it = returnedValues.find(value);
+  while (it != returnedValues.end()) {
+    path.push_back(value);
+    value = it->second;
+    it = returnedValues.find(value);
+  }
+  for (const auto &name : path) {
+    returnedValues[name] = value;
+  }
+  return value;
+}
+void cloneInlineCall(const Instruction &call, const Function &callee, int site,std::vector<Instruction> &insts,std::vector<Instruction> &allocas,InlineValues &returnedValues) {
+  int nextDef = 0;
+  InlineValues values;
+  for (int i = 0; i < (int) callee.params.size(); i++) {
+    int st = valueStart(call ,i);
+    if (st == -1) {
+      continue;
+    }
+    values["%" + callee.params[i].name] = call.operands[i].substr(st);
+  }
+  for (auto &inst : callee.blocks.front().insts) {
+    if (inst.kind == Instruction::Kind::RET) {
+      break;
+    }
+    Instruction clone = inst;
+    replaceInlineUses(clone, values);
+    if (inst.result != "") {
+      clone.result = "%inl." + std::to_string(site) + '.' + std::to_string(nextDef++);
+      values[inst.result] = clone.result;
+    }
+    if (clone.kind == Instruction::Kind::ALLOCA) {
+      allocas.push_back(std::move(clone));
+    } else {
+      insts.push_back(std::move(clone));
+    }
+  }
+  if (!call.result.empty()) {
+    Instruction ret = callee.blocks.front().insts.back();
+    replaceInlineUses(ret, values);
+    returnedValues[call.result] = ret.operands[0];
+  }
+}
+bool inlineCallsInFunction(Function &caller, const InlineCandidates &candidates) {
+  int site = 0;
+  int addedInstructions = 0;
+  InlineValues returnedValues;
+  std::vector<Instruction> allocas;
+  for (int b = 0; b < (int) caller.blocks.size(); b++) {
+    std::vector<Instruction> kept;
+    for (auto &inst : caller.blocks[b].insts) {
+      if (inst.kind != Instruction::Kind::CALL) {
+        kept.push_back(std::move(inst));
+        continue;
+      }
+      auto it = candidates.find(inst.op);
+      if (it == candidates.end()) {
+        kept.push_back(std::move(inst));
+        continue;
+      }
+      const Function &callee = *it->second;
+      int bodySize = (int) callee.blocks.front().insts.size() - 1;
+      int growth = (bodySize > 1 ? bodySize - 1 : 0);
+      if (addedInstructions + growth > 128) {
+        kept.push_back(std::move(inst));
+        continue;
+      }
+      cloneInlineCall(inst, callee, site, kept, allocas, returnedValues);
+      addedInstructions += growth;
+      site++;
+    }
+    caller.blocks[b].insts = std::move(kept);
+  }
+  if (site == 0) {
+    return false;
+  }
+  if (!allocas.empty()) {
+    auto &entry = caller.blocks.front();
+    for (auto &inst : entry.insts) {
+      allocas.push_back(std::move(inst));
+    }
+    entry.insts = std::move(allocas);
+  }
+  for (const auto &entry : returnedValues) {
+    resolveInlineResult(entry.first, returnedValues);
+  }
+  for (auto &block : caller.blocks) {
+    for (auto &inst : block.insts) {
+      replaceInlineUses(inst, returnedValues);
+    }
+  }
   return true;
 }
 
@@ -771,6 +968,15 @@ void optimizeModule(Module &module) {
       if (eliminateSelfTailRecursion(function)) {
         eliminateDeadCode(function);
       }
+    }
+  }
+  const InlineCandidates candidates = collectInlineCandidates(module);
+  for (Function &function : module.getFunctions()) {
+    if (function.isDeclaration) {
+      continue;
+    }
+    if (inlineCallsInFunction(function, candidates)) {
+      eliminateDeadCode(function);
     }
   }
 }
