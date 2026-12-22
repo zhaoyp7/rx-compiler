@@ -836,6 +836,13 @@ bool MirLowerer::tryLowerConstDivRem(MOpcode opcode, CgTypeId type,
   std::int64_t divisor = (isSigned ? signedWord(rhs.bits) : rhs.bits);
   bool negative = (divisor < 0);
   std::uint32_t magnitude = (std::uint32_t)(negative ? -divisor : divisor);
+  bool powerOfTwo = ((magnitude & (magnitude - 1)) == 0);
+  // Quotient correction and remainder reconstruction cost more than rem
+  // with the current emitter's register moves.
+  if (opcode == MOpcode::Rem && !powerOfTwo &&
+      computeSignedMagic(magnitude).needsAdd) {
+    return false;
+  }
   if (magnitude == 1 && wantsRemainder) {
     MInstruction zero;
     zero.opcode = MOpcode::LoadImm;
@@ -859,7 +866,6 @@ bool MirLowerer::tryLowerConstDivRem(MOpcode opcode, CgTypeId type,
     }
     return true;
   }
-  bool powerOfTwo = ((magnitude & (magnitude - 1)) == 0);
   if (!isSigned && powerOfTwo) {
     if (wantsRemainder) {
       VReg mask = materializeWord(magnitude - 1, context, block);
