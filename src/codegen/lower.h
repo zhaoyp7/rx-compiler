@@ -26,6 +26,7 @@ private:
   bool lowerFunction(const ir::Function &source, MFunction &out);
   bool lowerInstruction(const ir::Instruction &instruction,
                         FunctionContext &context, MBasicBlock &block);
+  bool lowerPhiEdges(const ir::Function &source, FunctionContext &context);
   bool lowerBinary(const ir::Instruction &instruction, FunctionContext &context,
                    MBasicBlock &block);
   bool lowerCompare(const ir::Instruction &instruction,

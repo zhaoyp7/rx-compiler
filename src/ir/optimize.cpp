@@ -1,8 +1,10 @@
 #include "ir/optimize.h"
 #include "ir/ir.h"
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace rx::ir {
@@ -159,6 +161,8 @@ int valueStart(const Instruction &inst, int index) {
     return (inst.operands.size() == 3 && index == 0) ? 0 : -1;
   } else if (kind == Instruction::Kind::CAST) {
     return (index == 0) ? 0 : -1;
+  } else if (kind == Instruction::Kind::PHI) {
+    return (index % 2 == 0) ? 0 : -1;
   }
   return -1;
 }
@@ -338,11 +342,12 @@ Fact evaluateScalar(const Instruction &inst, const Facts &values) {
   }
 }
 
+using BlockGraph = std::vector<std::vector<int>>;
 struct InstructionPosition {
   int block;
   int inst;
 };
-std::vector<std::vector<int>> buildSuccessors(const Function &function) {
+BlockGraph buildSuccessors(const Function &function) {
   int blockCount = function.blocks.size();
   std::unordered_map<std::string, int> labelToIndex;
   for (int i = 0; i < blockCount; i++) {
@@ -354,8 +359,7 @@ std::vector<std::vector<int>> buildSuccessors(const Function &function) {
   }
   return successors;
 }
-std::vector<bool>
-findReachableBlocks(const std::vector<std::vector<int>> &successors) {
+std::vector<bool> findReachableBlocks(const BlockGraph &successors) {
   std::vector<bool> reachable(successors.size());
   for (int i = 0; i < reachable.size(); i++) {
     reachable[i] = false;
@@ -376,8 +380,8 @@ findReachableBlocks(const std::vector<std::vector<int>> &successors) {
 }
 void propagateConstants(Function &function) {
   int blockCount = function.blocks.size();
-  std::vector<std::vector<int>> successors = buildSuccessors(function);
-  std::vector<std::vector<int>> predecessors(blockCount);
+  BlockGraph successors = buildSuccessors(function);
+  BlockGraph predecessors(blockCount);
   for (int i = 0; i < blockCount; i++) {
     for (int next : successors[i]) {
       predecessors[next].push_back(i);
@@ -474,9 +478,42 @@ bool isDceRoot(const Instruction &inst, const ScalarSlots &slots) {
   }
   return false;
 }
+void prunePhiInputs(Function &function, const BlockGraph &successors,
+                    const std::vector<bool> &reachable) {
+  std::unordered_map<int, std::unordered_map<std::string, int>> incoming;
+  for (int from = 0; from < (int)successors.size(); from++) {
+    if (!reachable[from]) {
+      continue;
+    }
+    for (int to : successors[from]) {
+      if (function.blocks[to].insts.front().kind == Instruction::Kind::PHI) {
+        incoming[to][function.blocks[from].label]++;
+      }
+    }
+  }
+  for (const auto &[block, counts] : incoming) {
+    for (auto &phi : function.blocks[block].insts) {
+      if (phi.kind != Instruction::Kind::PHI) {
+        break;
+      }
+      auto remaining = counts;
+      std::vector<std::string> kept;
+      for (std::size_t i = 0; i < phi.operands.size(); i += 2) {
+        auto it = remaining.find(phi.operands[i + 1]);
+        if (it != remaining.end() && it->second > 0) {
+          it->second--;
+          kept.push_back(std::move(phi.operands[i]));
+          kept.push_back(std::move(phi.operands[i + 1]));
+        }
+      }
+      phi.operands = std::move(kept);
+    }
+  }
+}
 void removeUnreachableBlocks(Function &function) {
   auto successors = buildSuccessors(function);
   auto reachable = findReachableBlocks(successors);
+  prunePhiInputs(function, successors, reachable);
   std::vector<BasicBlock> ans;
   for (int i = 0; i < (int)function.blocks.size(); i++) {
     if (reachable[i]) {
@@ -822,7 +859,9 @@ bool isInlineCandidate(const Function &function) {
   }
   std::vector<std::string> allocas;
   for (const auto &inst : insts) {
-    if ((inst.kind == Instruction::Kind::LOAD || inst.kind == Instruction::Kind::STORE) && integerWidth(inst.type) == 0 && inst.type != "ptr") {
+    if ((inst.kind == Instruction::Kind::LOAD ||
+         inst.kind == Instruction::Kind::STORE) &&
+        integerWidth(inst.type) == 0 && inst.type != "ptr") {
       return false;
     } else if (inst.kind == Instruction::Kind::CALL) {
       return false;
@@ -850,7 +889,7 @@ InlineCandidates collectInlineCandidates(const Module &module) {
   return candidates;
 }
 void replaceInlineUses(Instruction &inst, const InlineValues &values) {
-  for (int i = 0; i < (int) inst.operands.size(); i++) {
+  for (int i = 0; i < (int)inst.operands.size(); i++) {
     int st = valueStart(inst, i);
     if (st == -1) {
       continue;
@@ -862,7 +901,8 @@ void replaceInlineUses(Instruction &inst, const InlineValues &values) {
     }
   }
 }
-std::string resolveInlineResult(std::string value, InlineValues &returnedValues) {
+std::string resolveInlineResult(std::string value,
+                                InlineValues &returnedValues) {
   std::vector<std::string> path;
   auto it = returnedValues.find(value);
   while (it != returnedValues.end()) {
@@ -875,11 +915,14 @@ std::string resolveInlineResult(std::string value, InlineValues &returnedValues)
   }
   return value;
 }
-void cloneInlineCall(const Instruction &call, const Function &callee, int site,std::vector<Instruction> &insts,std::vector<Instruction> &allocas,InlineValues &returnedValues) {
+void cloneInlineCall(const Instruction &call, const Function &callee, int site,
+                     std::vector<Instruction> &insts,
+                     std::vector<Instruction> &allocas,
+                     InlineValues &returnedValues) {
   int nextDef = 0;
   InlineValues values;
-  for (int i = 0; i < (int) callee.params.size(); i++) {
-    int st = valueStart(call ,i);
+  for (int i = 0; i < (int)callee.params.size(); i++) {
+    int st = valueStart(call, i);
     if (st == -1) {
       continue;
     }
@@ -892,7 +935,8 @@ void cloneInlineCall(const Instruction &call, const Function &callee, int site,s
     Instruction clone = inst;
     replaceInlineUses(clone, values);
     if (inst.result != "") {
-      clone.result = "%inl." + std::to_string(site) + '.' + std::to_string(nextDef++);
+      clone.result =
+          "%inl." + std::to_string(site) + '.' + std::to_string(nextDef++);
       values[inst.result] = clone.result;
     }
     if (clone.kind == Instruction::Kind::ALLOCA) {
@@ -907,12 +951,13 @@ void cloneInlineCall(const Instruction &call, const Function &callee, int site,s
     returnedValues[call.result] = ret.operands[0];
   }
 }
-bool inlineCallsInFunction(Function &caller, const InlineCandidates &candidates) {
+bool inlineCallsInFunction(Function &caller,
+                           const InlineCandidates &candidates) {
   int site = 0;
   int addedInstructions = 0;
   InlineValues returnedValues;
   std::vector<Instruction> allocas;
-  for (int b = 0; b < (int) caller.blocks.size(); b++) {
+  for (int b = 0; b < (int)caller.blocks.size(); b++) {
     std::vector<Instruction> kept;
     for (auto &inst : caller.blocks[b].insts) {
       if (inst.kind != Instruction::Kind::CALL) {
@@ -925,7 +970,7 @@ bool inlineCallsInFunction(Function &caller, const InlineCandidates &candidates)
         continue;
       }
       const Function &callee = *it->second;
-      int bodySize = (int) callee.blocks.front().insts.size() - 1;
+      int bodySize = (int)callee.blocks.front().insts.size() - 1;
       int growth = (bodySize > 1 ? bodySize - 1 : 0);
       if (addedInstructions + growth > 128) {
         kept.push_back(std::move(inst));
@@ -958,6 +1003,333 @@ bool inlineCallsInFunction(Function &caller, const InlineCandidates &candidates)
   return true;
 }
 
+using PromotionSlotIds = std::unordered_map<std::string, int>;
+struct PromotionSlot {
+  std::string name;
+  std::string type;
+  std::vector<InstructionPosition> loads;
+  std::vector<InstructionPosition> stores;
+};
+struct PromotionCfg {
+  BlockGraph successors;
+  BlockGraph predecessors;
+  std::vector<int> reversePostorder;
+  std::vector<int> rank;
+  std::vector<int> idom;
+  BlockGraph children;
+  BlockGraph frontier;
+};
+struct SlotPhi {
+  int slot;
+  Instruction inst;
+};
+std::vector<PromotionSlot> collectPromotionSlots(const Function &function) {
+  PromotionSlotIds slotIds;
+  std::vector<PromotionSlot> ans;
+  ScalarSlots slots = collectScalarSlots(function);
+  for (const auto &inst : function.blocks.front().insts) {
+    if (inst.kind == Instruction::Kind::ALLOCA) {
+      auto it = slots.find(inst.result);
+      if (it == slots.end()) {
+        continue;
+      }
+      PromotionSlot tmp;
+      tmp.name = inst.result;
+      tmp.type = inst.type;
+      slotIds[tmp.name] = (int)ans.size();
+      ans.push_back(std::move(tmp));
+    }
+  }
+  for (int b = 0; b < (int)function.blocks.size(); b++) {
+    for (int i = 0; i < (int)function.blocks[b].insts.size(); i++) {
+      const auto &inst = function.blocks[b].insts[i];
+      if (inst.kind != Instruction::Kind::LOAD &&
+          inst.kind != Instruction::Kind::STORE) {
+        continue;
+      }
+      std::string addr =
+          (inst.kind == Instruction::Kind::LOAD ? inst.operands[0]
+                                                : inst.operands[1]);
+      auto it = slotIds.find(addr);
+      if (it == slotIds.end()) {
+        continue;
+      }
+      auto &slot = ans[it->second];
+      InstructionPosition pos{b, i};
+      if (inst.kind == Instruction::Kind::LOAD) {
+        slot.loads.push_back(pos);
+      } else {
+        slot.stores.push_back(pos);
+      }
+    }
+  }
+  return ans;
+}
+void appendPostorder(int block, const BlockGraph &successors,
+                     std::vector<bool> &visited, std::vector<int> &order) {
+  visited[block] = true;
+  for (int next : successors[block]) {
+    if (!visited[next]) {
+      appendPostorder(next, successors, visited, order);
+    }
+  }
+  order.push_back(block);
+}
+int intersectDominators(int a, int b, const PromotionCfg &cfg) {
+  while (a != b) {
+    if (cfg.rank[a] > cfg.rank[b]) {
+      a = cfg.idom[a];
+    } else {
+      b = cfg.idom[b];
+    }
+  }
+  return a;
+}
+PromotionCfg buildPromotionCfg(const Function &function) {
+  int sz = function.blocks.size();
+  PromotionCfg cfg;
+  cfg.successors = buildSuccessors(function);
+  cfg.predecessors.resize(sz);
+  cfg.rank.resize(sz);
+  cfg.children.resize(sz);
+  cfg.frontier.resize(sz);
+  cfg.idom.assign(sz, -1);
+  for (int b = 0; b < sz; b++) {
+    for (auto nxt : cfg.successors[b]) {
+      cfg.predecessors[nxt].push_back(b);
+    }
+  }
+  std::vector<bool> visited(function.blocks.size());
+  appendPostorder(0, cfg.successors, visited, cfg.reversePostorder);
+  std::reverse(cfg.reversePostorder.begin(), cfg.reversePostorder.end());
+  for (int i = 0; i < sz; i++) {
+    cfg.rank[cfg.reversePostorder[i]] = i;
+  }
+  cfg.idom[0] = 0;
+  bool flag = true;
+  while (flag) {
+    flag = false;
+    for (int i = 1; i < sz; i++) {
+      int res = -1, b = cfg.reversePostorder[i];
+      for (auto pre : cfg.predecessors[b]) {
+        if (cfg.idom[pre] != -1) {
+          res = (res == -1 ? pre : intersectDominators(res, pre, cfg));
+        }
+      }
+      if (cfg.idom[b] != res) {
+        cfg.idom[b] = res;
+        flag = true;
+      }
+    }
+  }
+  for (int b = 1; b < sz; b++) {
+    cfg.children[cfg.idom[b]].push_back(b);
+  }
+  for (int b = 0; b < sz; b++) {
+    if (cfg.predecessors[b].size() > 1) {
+      for (auto pre : cfg.predecessors[b]) {
+        int pos = pre;
+        while (pos != cfg.idom[b]) {
+          if (cfg.frontier[pos].empty() || cfg.frontier[pos].back() != b) {
+            cfg.frontier[pos].push_back(b);
+          }
+          pos = cfg.idom[pos];
+        }
+      }
+    }
+  }
+  return cfg;
+}
+bool canPromoteWithoutPhi(const PromotionSlot &slot, const PromotionCfg &cfg) {
+  if (slot.stores.empty()) {
+    return false;
+  }
+  InstructionPosition first = slot.stores.front();
+  for (const auto &store : slot.stores) {
+    if (store.block != first.block) {
+      return false;
+    }
+  }
+  for (const auto &load : slot.loads) {
+    if (load.block == first.block) {
+      if (load.inst <= first.inst) {
+        return false;
+      }
+    } else {
+      if (slot.stores.size() > 1) {
+        return false;
+      }
+      int b = load.block;
+      while (b != first.block && b != 0) {
+        b = cfg.idom[b];
+      }
+      if (b != first.block) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+std::vector<bool> findSlotLiveIn(const PromotionSlot &slot,
+                                 const PromotionCfg &cfg) {
+  int sz = cfg.idom.size();
+  std::vector<int> firstStore(sz, -1);
+  std::vector<bool> useBeforeStore(sz);
+  std::vector<bool> liveIn(sz);
+  for (const auto &store : slot.stores) {
+    if (firstStore[store.block] == -1) {
+      firstStore[store.block] = store.inst;
+    }
+  }
+  for (const auto &load : slot.loads) {
+    int first = firstStore[load.block];
+    if (first == -1 || load.inst < first) {
+      useBeforeStore[load.block] = true;
+    }
+  }
+  bool flag = true;
+  while (flag) {
+    flag = false;
+    for (int i = sz - 1; i >= 0; i--) {
+      int b = cfg.reversePostorder[i];
+      bool liveOut = false;
+      for (int suc : cfg.successors[b]) {
+        liveOut |= liveIn[suc];
+      }
+      bool nxt = useBeforeStore[b] || (liveOut && firstStore[b] == -1);
+      flag |= (liveIn[b] != nxt);
+      liveIn[b] = nxt;
+    }
+  }
+  return liveIn;
+}
+void placeSlotPhis(int id, const PromotionSlot &slot, const PromotionCfg &cfg,
+                   std::vector<std::vector<SlotPhi>> &phis) {
+  int sz = cfg.idom.size();
+  std::vector<int> pending;
+  std::vector<bool> visited(sz, false);
+  std::vector<bool> hasPhi(sz, false);
+  std::vector<bool> liveIn = findSlotLiveIn(slot, cfg);
+  for (auto store : slot.stores) {
+    pending.push_back(store.block);
+  }
+  while (!pending.empty()) {
+    int b = pending.back();
+    pending.pop_back();
+    for (auto join : cfg.frontier[b]) {
+      if (!liveIn[join] || hasPhi[join]) {
+        continue;
+      }
+      std::string name =
+          "%m2r.phi." + std::to_string(join) + "." + std::to_string(id);
+      phis[join].push_back(SlotPhi{
+          id, Instruction{Instruction::Kind::PHI, name, slot.type, "", {}}});
+      hasPhi[join] = true;
+      if (!visited[join]) {
+        visited[join] = true;
+        pending.push_back(join);
+      }
+    }
+  }
+}
+void renamePromotedSlots(int block, Function &function, const PromotionCfg &cfg,
+                         const PromotionSlotIds &slotIds,
+                         std::vector<std::vector<SlotPhi>> &phis,
+                         std::vector<std::vector<std::string>> &values,
+                         InlineValues &replacements) {
+  std::vector<int> pushed;
+  for (const auto &phi : phis[block]) {
+    values[phi.slot].push_back(phi.inst.result);
+    pushed.push_back(phi.slot);
+  }
+  auto &current = function.blocks[block];
+  std::vector<Instruction> kept;
+  kept.reserve(current.insts.size());
+  for (auto &inst : current.insts) {
+    const std::string *address;
+    if (inst.kind == Instruction::Kind::ALLOCA) {
+      address = &inst.result;
+    } else if (inst.kind == Instruction::Kind::LOAD) {
+      address = &inst.operands[0];
+    } else if (inst.kind == Instruction::Kind::STORE) {
+      address = &inst.operands[1];
+    } else {
+      kept.push_back(std::move(inst));
+      continue;
+    }
+    auto it = slotIds.find(*address);
+    if (it == slotIds.end()) {
+      kept.push_back(std::move(inst));
+      continue;
+    }
+    int id = it->second;
+    if (inst.kind == Instruction::Kind::STORE) {
+      values[id].push_back(resolveInlineResult(inst.operands[0], replacements));
+      pushed.push_back(id);
+    } else if (inst.kind == Instruction::Kind::LOAD) {
+      replacements[inst.result] = values[id].back();
+    }
+  }
+  current.insts = std::move(kept);
+  for (int next : cfg.successors[block]) {
+    for (auto &phi : phis[next]) {
+      phi.inst.operands.push_back(values[phi.slot].back());
+      phi.inst.operands.push_back(current.label);
+    }
+  }
+  for (int child : cfg.children[block]) {
+    renamePromotedSlots(child, function, cfg, slotIds, phis, values,
+                        replacements);
+  }
+  for (auto it = pushed.rbegin(); it != pushed.rend(); ++it) {
+    values[*it].pop_back();
+  }
+}
+bool promoteScalarSlots(Function &function) {
+  const auto slots = collectPromotionSlots(function);
+  if (slots.empty()) {
+    return false;
+  }
+  const PromotionCfg cfg = buildPromotionCfg(function);
+  PromotionSlotIds slotIds;
+  std::vector<std::vector<std::string>> values(slots.size());
+  std::vector<std::vector<SlotPhi>> phis(function.blocks.size());
+  for (int i = 0; i < (int)slots.size(); i++) {
+    const auto &slot = slots[i];
+    if (!canPromoteWithoutPhi(slot, cfg)) {
+      placeSlotPhis(i, slot, cfg, phis);
+    }
+    slotIds[slot.name] = i;
+    values[i].push_back(slot.type == "i1" ? "false" : "0");
+  }
+  InlineValues replacements;
+  renamePromotedSlots(0, function, cfg, slotIds, phis, values, replacements);
+  for (int b = 0; b < (int)phis.size(); b++) {
+    if (phis[b].empty()) {
+      continue;
+    }
+    auto &insts = function.blocks[b].insts;
+    std::vector<Instruction> withPhis;
+    withPhis.reserve(phis[b].size() + insts.size());
+    for (auto &phi : phis[b]) {
+      withPhis.push_back(std::move(phi.inst));
+    }
+    for (auto &inst : insts) {
+      withPhis.push_back(std::move(inst));
+    }
+    insts = std::move(withPhis);
+  }
+  for (const auto &entry : replacements) {
+    resolveInlineResult(entry.first, replacements);
+  }
+  for (auto &block : function.blocks) {
+    for (auto &inst : block.insts) {
+      replaceInlineUses(inst, replacements);
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 void optimizeModule(Module &module) {
@@ -976,6 +1348,11 @@ void optimizeModule(Module &module) {
       continue;
     }
     if (inlineCallsInFunction(function, candidates)) {
+      eliminateDeadCode(function);
+    }
+  }
+  for (Function &function : module.getFunctions()) {
+    if (!function.isDeclaration && promoteScalarSlots(function)) {
       eliminateDeadCode(function);
     }
   }

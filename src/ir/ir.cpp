@@ -74,6 +74,15 @@ void Instruction::print(std::ostream &out) const {
   } else if (kind == Kind::CAST) {
     out << "  " << result << " = " << op << " " << type << " " << operands[0]
         << " to " << operands[1] << "\n";
+  } else if (kind == Kind::PHI) {
+    out << "  " << result << " = phi " << type;
+    for (std::size_t i = 0; i < operands.size(); i += 2) {
+      if (i != 0) {
+        out << ',';
+      }
+      out << " [ " << operands[i] << ", %" << operands[i + 1] << " ]";
+    }
+    out << '\n';
   } else if (kind == Kind::BR) {
     if (operands.size() == 1) {
       out << "  br label %" << operands[0] << "\n";
@@ -208,9 +217,7 @@ void Module::addDeclaration(const std::string &name,
   fn.isDeclaration = true;
 }
 std::size_t Module::functionCount() const { return functions.size(); }
-void Module::reserveFunctions(std::size_t count) {
-  functions.reserve(count);
-}
+void Module::reserveFunctions(std::size_t count) { functions.reserve(count); }
 bool Module::hasType(const std::string &name) const {
   for (const auto &type : types) {
     if (type.name == name) {
@@ -230,14 +237,8 @@ void Module::addVecType() {
   addStructType("%struct.Vec", {"ptr", "i32", "i32"});
 }
 
-const std::vector<NamedType> &Module::getTypes() const {
-  return types;
-}
-const std::vector<Function> &Module::getFunctions() const {
-  return functions;
-}
-std::vector<Function> &Module::getFunctions() {
-  return functions;
-}
+const std::vector<NamedType> &Module::getTypes() const { return types; }
+const std::vector<Function> &Module::getFunctions() const { return functions; }
+std::vector<Function> &Module::getFunctions() { return functions; }
 
 } // namespace rx::ir

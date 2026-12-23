@@ -5,9 +5,82 @@
 #include "codegen/operand.h"
 #include "codegen/type.h"
 #include "ir/ir.h"
+#include <algorithm>
+#include <map>
 
 namespace rx::codegen {
 namespace {
+struct PhiCopy {
+  VReg destination;
+  MOperand source;
+};
+void appendPhiCopy(const PhiCopy &copy, MBasicBlock &block) {
+  MOpcode opcode = (copy.source.kind == MOperandKind::VReg) ? MOpcode::Copy
+                                                            : MOpcode::LoadImm;
+  block.instructions.push_back(
+      MInstruction{opcode, copy.destination, {copy.source}, {}});
+}
+void appendParallelCopies(std::vector<PhiCopy> copies, MFunction &function,
+                          const CgTypeArena &arena, MBasicBlock &block) {
+  copies.erase(std::remove_if(copies.begin(), copies.end(),
+                              [](const PhiCopy &copy) {
+                                return copy.source.kind == MOperandKind::VReg &&
+                                       copy.source.index == copy.destination;
+                              }),
+               copies.end());
+  while (!copies.empty()) {
+    auto ready =
+        std::find_if(copies.begin(), copies.end(), [&](const PhiCopy &copy) {
+          return std::none_of(
+              copies.begin(), copies.end(), [&](const PhiCopy &other) {
+                return other.source.kind == MOperandKind::VReg &&
+                       other.source.index == copy.destination;
+              });
+        });
+    if (ready != copies.end()) {
+      appendPhiCopy(*ready, block);
+      copies.erase(ready);
+      continue;
+    }
+    VReg saved = copies.front().destination;
+    VReg temp = createVReg(function, function.vregs[saved].type, arena);
+    appendPhiCopy(PhiCopy{temp, {MOperandKind::VReg, saved, 0}}, block);
+    for (auto &copy : copies) {
+      if (copy.source.kind == MOperandKind::VReg &&
+          copy.source.index == saved) {
+        copy.source.index = temp;
+      }
+    }
+  }
+}
+void placePhiEdgeCopies(int from, int to, std::vector<PhiCopy> copies,
+                        MFunction &function, const CgTypeArena &arena) {
+  MBasicBlock edge;
+  appendParallelCopies(std::move(copies), function, arena, edge);
+  if (edge.instructions.empty()) {
+    return;
+  }
+  auto &instructions = function.blocks[from].instructions;
+  if (instructions.back().opcode == MOpcode::Jump) {
+    MInstruction jump = std::move(instructions.back());
+    instructions.pop_back();
+    for (auto &inst : edge.instructions) {
+      instructions.push_back(std::move(inst));
+    }
+    instructions.push_back(std::move(jump));
+    return;
+  }
+  int edgeIndex = (int)function.blocks.size();
+  for (auto &operand : instructions.back().operands) {
+    if (operand.kind == MOperandKind::Block && operand.index == to) {
+      operand.index = edgeIndex;
+    }
+  }
+  edge.label = "phi.edge." + std::to_string(from) + "." + std::to_string(to);
+  edge.instructions.push_back(MInstruction{
+      MOpcode::Jump, InvalidVReg, {{MOperandKind::Block, to, 0}}, {}});
+  function.blocks.push_back(std::move(edge));
+}
 MOpcode selectBinaryOpcode(const std::string &op) {
   if (op == "add") {
     return MOpcode::Add;
@@ -191,9 +264,14 @@ bool MirLowerer::lowerFunction(const ir::Function &source, MFunction &out) {
       CgTypeId resultType = InvalidCgType;
       if (inst.kind == ir::Instruction::Kind::ALLOCA) {
         resultType = arena.getPointer();
-      } else if (inst.kind == ir::Instruction::Kind::LOAD) {
+      } else if (inst.kind == ir::Instruction::Kind::LOAD ||
+                 inst.kind == ir::Instruction::Kind::PHI) {
         TypeParseResult parsed = parser.parse(inst.type);
         if (!parsed.ok) {
+          return false;
+        }
+        if (inst.kind == ir::Instruction::Kind::PHI &&
+            arena.get(parsed.type).kind != CgTypeKind::Integer) {
           return false;
         }
         resultType = parsed.type;
@@ -256,12 +334,53 @@ bool MirLowerer::lowerFunction(const ir::Function &source, MFunction &out) {
   for (int i = 0; i < (int)source.blocks.size(); i++) {
     const auto &block = source.blocks[i];
     for (const auto &inst : block.insts) {
+      if (inst.kind == ir::Instruction::Kind::PHI) {
+        continue;
+      }
       if (!lowerInstruction(inst, context, result.blocks[i])) {
         return false;
       }
     }
   }
+  if (!lowerPhiEdges(source, context)) {
+    return false;
+  }
   out = result;
+  return true;
+}
+bool MirLowerer::lowerPhiEdges(const ir::Function &source,
+                               FunctionContext &context) {
+  for (int to = 0; to < (int)source.blocks.size(); to++) {
+    std::map<int, std::vector<PhiCopy>> copiesByPredecessor;
+    for (const auto &phi : source.blocks[to].insts) {
+      if (phi.kind != ir::Instruction::Kind::PHI) {
+        break;
+      }
+      VReg destination = context.valueRegs.at(phi.result);
+      CgTypeId type = context.valueTypes.at(phi.result);
+      for (std::size_t i = 0; i < phi.operands.size(); i += 2) {
+        int from = context.blockIndices.at(phi.operands[i + 1]);
+        auto &copies = copiesByPredecessor[from];
+        if (!copies.empty() && copies.back().destination == destination) {
+          continue;
+        }
+        OperandResult decoded =
+            decoder.decodeValue(phi.operands[i], type, context.valueTypes);
+        if (!decoded.ok) {
+          return false;
+        }
+        MOperand value =
+            (decoded.value.kind == OperandKind::ValueRef)
+                ? MOperand{MOperandKind::VReg,
+                           context.valueRegs.at(decoded.value.name), 0}
+                : MOperand{MOperandKind::Immediate, 0, decoded.value.bits};
+        copies.push_back(PhiCopy{destination, value});
+      }
+    }
+    for (auto &[from, copies] : copiesByPredecessor) {
+      placePhiEdgeCopies(from, to, std::move(copies), context.function, arena);
+    }
+  }
   return true;
 }
 bool MirLowerer::lowerInstruction(const ir::Instruction &instruction,
@@ -432,7 +551,7 @@ bool MirLowerer::lowerBinary(const ir::Instruction &instruction,
   }
   VReg result = context.valueRegs[instruction.result];
   if (tryLowerConstDivRem(opcode, type, lhsDecoded.value, rhsDecoded.value,
-                         result, context, block)) {
+                          result, context, block)) {
     return true;
   }
   VReg lhs, rhs;
@@ -822,9 +941,10 @@ bool MirLowerer::lowerCall(const ir::Instruction &instruction,
 }
 
 bool MirLowerer::tryLowerConstDivRem(MOpcode opcode, CgTypeId type,
-                                    const DecodedOperand &lhs,
-                                    const DecodedOperand &rhs, VReg result,
-                                    FunctionContext &context, MBasicBlock &block) {
+                                     const DecodedOperand &lhs,
+                                     const DecodedOperand &rhs, VReg result,
+                                     FunctionContext &context,
+                                     MBasicBlock &block) {
   if ((opcode != MOpcode::Div && opcode != MOpcode::Divu &&
        opcode != MOpcode::Rem && opcode != MOpcode::Remu) ||
       type != arena.getInteger(32) || rhs.kind != OperandKind::Integer ||
@@ -883,13 +1003,16 @@ bool MirLowerer::tryLowerConstDivRem(MOpcode opcode, CgTypeId type,
   if (powerOfTwo) {
     VReg shift = materializeWord(floorLog2(magnitude), context, block);
     VReg signShift = materializeWord(31, context, block);
-    VReg sign = appendWordBinary(MOpcode::Sra, dividend, signShift, context, block);
+    VReg sign =
+        appendWordBinary(MOpcode::Sra, dividend, signShift, context, block);
     VReg mask = materializeWord(magnitude - 1, context, block);
     VReg bias = appendWordBinary(MOpcode::And, sign, mask, context, block);
-    VReg adjusted = appendWordBinary(MOpcode::Add, dividend, bias, context, block);
+    VReg adjusted =
+        appendWordBinary(MOpcode::Add, dividend, bias, context, block);
     appendBinary(MOpcode::Sra, quotient, adjusted, shift, block);
     if (wantsRemainder) {
-      VReg product = appendWordBinary(MOpcode::Sll, quotient, shift, context, block);
+      VReg product =
+          appendWordBinary(MOpcode::Sll, quotient, shift, context, block);
       appendBinary(MOpcode::Sub, result, dividend, product, block);
       return true;
     }
@@ -900,7 +1023,8 @@ bool MirLowerer::tryLowerConstDivRem(MOpcode opcode, CgTypeId type,
   }
   if (wantsRemainder) {
     VReg factor = materializeWord(magnitude, context, block);
-    VReg product = appendWordBinary(MOpcode::Mul, quotient, factor, context, block);
+    VReg product =
+        appendWordBinary(MOpcode::Mul, quotient, factor, context, block);
     appendBinary(MOpcode::Sub, result, dividend, product, block);
   } else if (negative) {
     VReg zero = materializeWord(0, context, block);
@@ -908,7 +1032,8 @@ bool MirLowerer::tryLowerConstDivRem(MOpcode opcode, CgTypeId type,
   }
   return true;
 }
-VReg MirLowerer::materializeWord(std::uint32_t bits, FunctionContext &context,MBasicBlock &block) {
+VReg MirLowerer::materializeWord(std::uint32_t bits, FunctionContext &context,
+                                 MBasicBlock &block) {
   DecodedOperand tmp;
   tmp.type = arena.getInteger(32);
   tmp.kind = OperandKind::Integer;
@@ -917,19 +1042,24 @@ VReg MirLowerer::materializeWord(std::uint32_t bits, FunctionContext &context,MB
   materialize(tmp, context, block, result);
   return result;
 }
-VReg MirLowerer::appendWordBinary(MOpcode opcode, VReg lhs, VReg rhs,FunctionContext &context, MBasicBlock &block) {
+VReg MirLowerer::appendWordBinary(MOpcode opcode, VReg lhs, VReg rhs,
+                                  FunctionContext &context,
+                                  MBasicBlock &block) {
   VReg res = createVReg(context.function, arena.getInteger(32), arena);
   appendBinary(opcode, res, lhs, rhs, block);
   return res;
 }
 void MirLowerer::emitUnsignedMagicQuotient(VReg dividend, std::uint32_t divisor,
-                                          VReg result, FunctionContext &context,
-                                          MBasicBlock &block) {
+                                           VReg result,
+                                           FunctionContext &context,
+                                           MBasicBlock &block) {
   DivisionMagic magic = computeUnsignedMagic(divisor);
   VReg multiplier = materializeWord(magic.multiplier, context, block);
-  VReg high = appendWordBinary(MOpcode::Mulhu, dividend, multiplier, context, block);
+  VReg high =
+      appendWordBinary(MOpcode::Mulhu, dividend, multiplier, context, block);
   if (magic.needsAdd) {
-    VReg difference = appendWordBinary(MOpcode::Sub, dividend, high, context, block);
+    VReg difference =
+        appendWordBinary(MOpcode::Sub, dividend, high, context, block);
     VReg one = materializeWord(1, context, block);
     VReg half = appendWordBinary(MOpcode::Srl, difference, one, context, block);
     high = appendWordBinary(MOpcode::Add, high, half, context, block);
@@ -938,20 +1068,23 @@ void MirLowerer::emitUnsignedMagicQuotient(VReg dividend, std::uint32_t divisor,
   appendBinary(MOpcode::Srl, result, high, shift, block);
 }
 void MirLowerer::emitSignedMagicQuotient(VReg dividend, std::uint32_t magnitude,
-                                        VReg result, FunctionContext &context,
-                                        MBasicBlock &block) {
+                                         VReg result, FunctionContext &context,
+                                         MBasicBlock &block) {
   DivisionMagic magic = computeSignedMagic(magnitude);
   VReg multiplier = materializeWord(magic.multiplier, context, block);
-  VReg quotient = appendWordBinary(MOpcode::Mulh, dividend, multiplier, context, block);
+  VReg quotient =
+      appendWordBinary(MOpcode::Mulh, dividend, multiplier, context, block);
   if (magic.needsAdd) {
-    quotient = appendWordBinary(MOpcode::Add, quotient, dividend, context, block);
+    quotient =
+        appendWordBinary(MOpcode::Add, quotient, dividend, context, block);
   }
   if (magic.shift != 0) {
     VReg shift = materializeWord(magic.shift, context, block);
     quotient = appendWordBinary(MOpcode::Sra, quotient, shift, context, block);
   }
   VReg signShift = materializeWord(31, context, block);
-  VReg correction = appendWordBinary(MOpcode::Srl, quotient, signShift, context, block);
+  VReg correction =
+      appendWordBinary(MOpcode::Srl, quotient, signShift, context, block);
   appendBinary(MOpcode::Add, result, quotient, correction, block);
 }
 
