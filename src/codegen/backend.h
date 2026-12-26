@@ -37,6 +37,9 @@ public:
 private:
   void loadVReg(const FrameLayout &frame, VReg value, PhysReg destination);
   void storeVReg(const FrameLayout &frame, VReg value, PhysReg source);
+  PhysReg readVReg(const FrameLayout &frame, VReg value, PhysReg scratch);
+  PhysReg resultReg(VReg value, PhysReg scratch) const;
+  void emitCopy(const FrameLayout &frame, VReg dest, VReg sour);
   bool emitFunction(const MFunction &function, int functionIndex);
   bool emitInstruction(const MFunction &function, const FrameLayout &frame,
                        const MInstruction &instruction, int functionIndex);
