@@ -4,7 +4,7 @@
 
 课程要求实现寄存器分配、常量传播、死代码消除、内联、尾递归优化、除法与模数优化。Optimize 正确性占总评 35%，排名占 15%，还需通过 Code Review。[课程要求](docs/requirement.md)
 
-当前已完成 O8 SROA，接下来先做 O6.2 增强函数内联，再做 O9 SCCP。O6.2 以 O8（`f42a09e`）为对照基线，官方 Optimize 的 13 个程序、39 组输入在本地合计 **52,019,783,466 cycles**。每一步先与上一版本比较，OJ 成绩另用正式提交结果。[性能记录](docs/performance.md)
+当前已完成 O6.2 增强函数内联（`e6220a1`）。官方 Optimize 的 13 个程序、39 组输入在本地全部通过，合计 **46,143,221,319 cycles**，折算得分 **0.252083**。O9 以这次提交为基线，后续每一步与上一版本比较，OJ 成绩另用正式提交结果。[性能记录](docs/performance.md#L222)
 
 | 开发顺序 | 目标 | 落点 | 初版验收证据 |
 | --- | --- | --- | --- |
@@ -16,13 +16,20 @@
 | O7 | 标量槽提升（Mem2Reg） | LLVM 子集 IR、PHI 的 MIR 降级 | 非逃逸标量槽提升为 SSA，分支和循环边正确传值 |
 | O8 | 聚合对象标量拆分（SROA） | LLVM 子集 IR | 固定布局的聚合槽拆出独立字段或元素槽，可交给 Mem2Reg |
 | O6.2 | 增强函数内联（Advanced Inline） | LLVM 子集 IR | 主循环中对 `update` 的调用消失，按值传递的 `State` 副本可由 SROA 拆分并交给 Mem2Reg |
-| O9 | 稀疏条件常量传播（SCCP） | LLVM 子集 IR | PHI 只合并可执行入边的值，恒定分支折叠后清理不可达代码 |
+| O9 | 直接使用物理寄存器发射汇编（Register-aware Code Emission） | RV32IM 汇编发射 | 操作数和结果都在寄存器时，二元运算直接发射一条指令。溢出和调用传参仍正确 |
+| O10 | 指令合并与代数化简（InstCombine） | LLVM 子集 IR | 消除 `x + 0`、`x & 0` 等冗余计算，保留产生输入值的副作用 |
+| O11 | 稀疏条件常量传播（SCCP） | LLVM 子集 IR | PHI 只合并可执行入边的值，恒定分支折叠后清理不可达代码 |
+| O12 | 控制流图简化（SimplifyCFG） | LLVM 子集 IR | 缩短跳转链，合并可直连的块，PHI 的值和前驱保持对应 |
 
 O2 和 O3 提供后续变换所需的清理能力。O4 直接利用 O2 暴露的常量除数，改动范围集中，先于需要改写控制流的 O5、O6。O5 先在原函数内改写入口和参数更新，O6 再处理跨函数的重命名和克隆。
 
-O6.2 在 O8 之后开发，执行时扩展原有的 O6 内联步骤。内联把被调用函数的形参、局部槽和返回值放进调用者，O8 随后拆分符合条件的聚合槽，O7 将标量槽提升为 SSA 值，O9 再利用这些定义和 PHI 做常量传播。
+**开发顺序**为 O6.2 → O9 → O10 → O11 → O12。先让汇编发射器用好现有的寄存器分配结果，再回到 IR。O10 用代数规则化简表达式，O11 沿可执行路径传播常量，O12 清理折叠分支后留下的跳转和合流。
 
-最终 CodeGen 顺序为 **O2 常量传播和 O3 DCE → O5 尾递归优化 → O6 内联（含 O6.2）→ O8 SROA → O7 Mem2Reg → O9 SCCP 和 O3 DCE → MIR 降级及 O4 常量除模 → 寄存器分配、栈帧与发射**。优化后的 LLVM IR 供 Clang 独立验证，最终汇编继续由自研后端生成。[IR 数据结构](src/ir/ir.h) · [指令选择](src/codegen/lower.cpp) · [汇编入口](src/codegen/backend.cpp)
+**编译时的执行顺序**按数据依赖安排。O6.2 扩展原有 O6 的内联步骤，O9 在后端拿到寄存器分配结果后执行。
+
+1. **生成 SSA。** O2 常量传播 → O5 尾递归优化 → O6 内联（含 O6.2）→ O8 SROA → O7 Mem2Reg。沿用各步已有的 O3 清理。
+2. **优化 SSA。** O10 InstCombine → O11 SCCP → O12 SimplifyCFG。各步改写后按需调用 O3 清理死代码。`--stage ir --opt on` 输出到这里的 LLVM IR，供 Clang 独立验证。
+3. **生成汇编。** MIR 降级（含 O4 常量除模和 PHI 并行复制）→ O1 寄存器分配 → 栈帧布局 → O9 汇编发射。最终汇编由自研后端生成。[优化入口](src/ir/optimize.cpp#L1797) · [指令选择](src/codegen/lower.cpp) · [汇编入口](src/codegen/backend.cpp)
 
 ## O2 常量传播与分支折叠
 
@@ -46,7 +53,7 @@ O6.2 在 O8 之后开发，执行时扩展原有的 O6 内联步骤。内联把�
 - 用两条分支都写 `6` 和分别写 `6/7` 测合流。用循环计数器测回边，用 `set(&mut x)` 测调用后读取更新值。算术至少检查 32 位回绕、有符号与无符号右移、移位量 32、bool 的 `i1/i8` 转换。
 - 官方 `scalar-optimization` 有 `4 * 7 == 28`，适合验证折叠。`loop-state-merges` 用于检查循环携带值。[标量用例](tests/official/optimization/scalar-optimization/acc-scalar-optimization.rx) · [循环用例](tests/official/optimization/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx)
 
-## O3–O9 的实现边界
+## O3–O12 的实现边界
 
 ### O3 死代码消除
 
@@ -77,7 +84,7 @@ O6.2 在 O8 之后开发，执行时扩展原有的 O6 内联步骤。内联把�
 - 复用 `collectScalarSlots` 筛选地址只用于直接读写的整数和 bool 槽。先做单块写后读和单次写入支配所有读取。用到某次写入的 `LOAD` 直接替换成写入值，最后清理已提升的槽及其读写。
 - 再处理分支和循环。建立 CFG、支配关系和支配边界，在多条路径的定义需要合流时插入 `PHI`，沿支配树重命名。循环头分别登记初始入边和各条回边传入的值。
 - 为 LLVM IR 增加 `PHI` 的表示和打印，并让 O3 识别其值用途。删除不可达块或改跳转时同步更新 PHI 的入边。后端在寄存器分配前把 PHI 降为对应入边的并行复制，必要时拆临界边，用临时值解开交换和轮换产生的复制环。
-- 用分支两侧分别赋值、循环计数器、多个回边以及 `a` 和 `b` 交换验证。再跑 `loop-state-merges` 和 O6 已内联的 `integer-mixing`，对照热点循环的标量槽读写、汇编和 cycles。[槽筛选](src/ir/optimize.cpp#L223) · [循环合流用例](tests/official/optimization/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx)
+- 用分支两侧分别赋值、循环计数器、多个回边以及 `a` 和 `b` 交换验证。再跑 `loop-state-merges` 和 O6 已内联的 `integer-mixing`，对照热点循环的标量槽读写、汇编和 cycles。[槽筛选](src/ir/optimize.cpp#L228) · [循环合流用例](tests/official/optimization/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx)
 
 ### O8 聚合对象标量拆分（SROA）
 
@@ -87,33 +94,59 @@ O6.2 在 O8 之后开发，执行时扩展原有的 O6 内联步骤。内联把�
 
 ### O6.2 增强函数内联（Advanced Inline）
 
-O8 在官方用例中找到的 4 个候选槽都属于 `scalar-optimization`。主循环每轮调用 `s = update(s, i, bias)`，整个 `State` 需要跨函数传入和返回。O6.2 的目标是把这次调用展开，让 O8 能在同一个函数内追踪这些复制。[现有内联筛选](src/ir/optimize.cpp#L843) · [调用点](tests/official/optimization/scalar-optimization/acc-scalar-optimization.rx#L42)
+O8 在官方用例中找到的 4 个候选槽都属于 `scalar-optimization`。主循环每轮调用 `s = update(s, i, bias)`，整个 `State` 需要跨函数传入和返回。O6.2 的目标是把这次调用展开，让 O8 能在同一个函数内追踪这些复制。[现有内联筛选](src/ir/optimize.cpp#L867) · [调用点](tests/official/optimization/scalar-optimization/acc-scalar-optimization.rx#L42)
 
 1. **内联多基本块函数。** 保留 O6 的单块路径，扩展候选筛选和代码增长预算。在 `CALL` 处拆开调用者的基本块，给被调用函数的块标签和 SSA 结果分配新名字，再克隆指令、重定向分支。每条返回路径都跳到调用点后续代码所在的块。
 2. **支持聚合参数和返回值。** 实参只求值一次，按值传入的结构体和定长数组保留独立副本。单一返回值直接替换原调用结果。多个返回路径各自把值写入同一个结果槽，在后续块开头读取，供原调用结果的用途使用。
 3. **克隆聚合局部槽。** 每个内联点独立命名，地址不外露的局部槽在调用者入口分配。初始化和字段读写留在原执行路径，确保循环中的每次调用都重新初始化，修改副本不会影响原对象。
 4. **接入并验收。** 沿用内联后的 O8 SROA 和 O7 Mem2Reg。用分支返回、同一函数的多个调用点和聚合复制测试控制流与副本语义。对照 O8，检查 `_rx_main` 中对 `update` 的调用是否消失、`State` 字段是否通过循环 PHI 传递，再核对官方三组输入的输出和 cycles。[聚合快照用例](tests/custom/codegen/containers/acc-nested-aggregate-abi.rx)
 
-### O9 稀疏条件常量传播（SCCP）
+### O9 直接使用物理寄存器发射汇编（Register-aware Code Emission）
 
-- 在 Mem2Reg 之后跟踪 SSA 值和可执行的 CFG 边。值区分待分析、常量和变化值，已有整数运算、比较和转换的折叠逻辑继续复用。根据已知分支条件标记可执行边，PHI 只合并已标记入边的值。
-- 让值变化和新入边都触发重新求值，直到稳定再替换常量、折叠分支。更新 PHI 的入边后接 O3，清理不可达块和无用计算。早期 O2 仍用于 O5、O6 前的常量传播和分支清理。
-- 用一条入边不可达、两条可达边给出不同值以及循环回边晚到的三个例子验证。对照 O6.2 的优化 IR，检查恒定分支和无用计算的去除，同时确认活路径上的调用和可观察写入仍执行。[现有常量传播和 DCE](src/ir/optimize.cpp)
+1. 在 `AssemblyEmitter::emitInstruction` 中读取 `allocation.registers`。先改二元运算。若两个输入在 `s8`、`s7`，结果分配到 `s9`，直接发射 `add s9, s8, s7`，省去经 `t0`、`t1` 中转的三条 `mv`。
+2. 仅在操作数溢出时从栈读入临时寄存器，结果溢出时再写回。覆盖两个输入同时溢出、结果也在栈上的情况。大偏移栈访问保留 `t6` 计算地址，避免覆盖尚未使用的值。
+3. 再覆盖立即数、复制、栈帧地址、访存和条件分支。复制两端在同一寄存器时省略指令。调用传参、返回值和被调方保存寄存器继续遵守现有 ABI。沿用现有分配器和 PHI 降级。
+4. 对照 O6.2 的 `scalar-optimization` 热循环，检查相同的优化 IR 是否生成更少的搬运指令。用 `stack` 和 `linear` 两种模式验证溢出、大栈帧和跨调用活跃值，再比较 cycles。[汇编发射](src/codegen/backend.cpp#L193) · [寄存器分配](src/codegen/regalloc.cpp) · [大栈帧](tests/official/codegen/comprehensive-large-frame/acc-large-frame-live-values.rx) · [跨调用活跃值](tests/official/optimization/live-state-calls/acc-recursive-calls-preserve-32-runtime-values.rx)
+
+### O10 指令合并与代数化简（InstCombine）
+
+1. 在 O7 之后扫描整数 SSA 表达式。先处理 `x + 0 → x`、`x - 0 → x`、`x * 1 → x`、`x * 0 → 0`、`x & 0 → 0`、`x | 0 → x` 和 `x ^ x → 0`。交换律只用于允许交换的运算，常量按原位宽表示。
+2. 记录结果名到替代值的映射，更新普通指令和 PHI 的值操作数。让受影响的指令继续化简，直到没有新替换。两个操作数都是常量时复用 O2 的折叠逻辑，最后交给 O3 清理无用定义。
+3. 用 `scalar-optimization` 的 `(k & 0) + 0` 检查整条计算链以及使用它的加法能否消失。用 `get_i32() * 0` 检查读取仍执行一次，用 `0 - x` 检查减法方向。覆盖 bool 转换和整数回绕。[标量用例](tests/official/optimization/scalar-optimization/acc-scalar-optimization.rx) · [整数折叠](src/ir/optimize.cpp#L56) · [值操作数位置](src/ir/optimize.cpp#L151)
+
+### O11 稀疏条件常量传播（SCCP）
+
+1. 在 O10 之后建立 SSA 定义到用途的索引，从入口开始跟踪可执行的 CFG 边。复用 O2 的 `Pending`、`Constant`、`Varying` 和整数求值逻辑。形参及无法推断的运行时结果按 `Varying` 处理。
+2. 用工作表处理值变化和新增可执行边。无条件跳转直接标记目标边。条件为常量时只标记选中的边，为 `Varying` 时标记两条边，为 `Pending` 时等待条件更新。PHI 只合并可执行入边的值，即使目标块已经访问过，新到的回边也要触发重新求值。
+3. 分析稳定后统一替换常量、折叠分支。调用 O3 删除不可达块并裁剪 PHI 入边，再清理无用计算。保留 O5、O6 之前的 O2，继续为尾递归消除和内联提供简化后的函数体。
+4. 对照 O10 的 IR，分别验证一条入边不可达、两条可达边给出不同值、循环回边晚到后推翻初始常量。检查活路径的调用和可观察写入仍执行。[事实合并与求值](src/ir/optimize.cpp#L288) · [PHI 入边清理](src/ir/optimize.cpp#L482) · [循环合流](tests/official/optimization/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx)
+
+### O12 控制流图简化（SimplifyCFG）
+
+1. 从 O11 清理后的可达块建立前驱和后继关系。先将两个目标相同的条件跳转改成无条件跳转，按实际边数同步裁剪 PHI。若 PHI 只剩一条入边且输入值不同于自身结果，用这个值替换 PHI 的所有用途。
+2. 合并直连块。若 `A` 无条件跳到 `B`，且 `B` 只有来自 `A` 的一条入边，先消解 `B` 的单入边 PHI，再用 `B` 的指令替换 `A` 末尾的跳转。把后继 PHI 中来自 `B` 的标签改为 `A`。保留函数入口，跳过自环。
+3. 绕过只含一条无条件跳转且目标不是自身的非入口块。将目标 PHI 中来自空块的值分配给改道的前驱。若同一前驱已有直达目标的边且两路传值不同，保留空块，以免丢失路径信息。
+4. 每轮改写后更新 CFG，直到没有可简化的块，再做 O3 清理。用连续空跳转、菱形分支不同传值和循环回边交换做自测。对照 O11 的块数、跳转数和实际输出，用 LLVM 验证 PHI 的前驱及类型。[CFG 构建](src/ir/optimize.cpp#L351) · [复杂控制流](tests/official/optimization/large-control-flow/acc-large-control-flow.rx) · [循环合流](tests/official/optimization/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx)
 
 ## 验证与收尾
 
-每轮先用一个实际能触发变换的 Rx 源码对照生成物和输出，再跑目标主题。开关接通后，用相同 REIMU、运行时、输入、内存和栈限制做对照，保留 profile。例如：
+每轮修改前保存上一版编译器，修改后先用一个能触发变换的 Rx 用例检查生成物和输出，再跑目标主题。下面以 O9 为例，两轮固定 REIMU、运行时、输入、内存、栈限制和编译选项。
 
 ```bash
-make test FILTER=official:optimization:scalar-optimization STAGE=optimization \
-  COMPILE_TIMEOUT=30 RUN_TIMEOUT=60 \
-  CODEGEN='./build/rxc --stage codegen {source} --regalloc linear --opt off -o {output}'
+# 开始修改 O9 前，在 O6.2 的代码上执行
+cmake --build build -j8
+opt_dir="$(mktemp -d /tmp/rx-opt.XXXXXX)"
+cp build/rxc "$opt_dir/rxc-o62"
 
-make test FILTER=official:optimization:scalar-optimization STAGE=optimization \
-  COMPILE_TIMEOUT=30 RUN_TIMEOUT=60 \
-  CODEGEN='./build/rxc --stage codegen {source} --regalloc linear --opt on -o {output}'
+# 完成 O9 后，在同一个终端执行
+run_cmd='target/reimu/linux/x86_64/release/reimu --memory=256M --stack=1M -f {output},{runtime} -o {stdout} -p {profile} 1>&2'
+for compiler in "$opt_dir/rxc-o62" ./build/rxc; do
+  make test FILTER=official:optimization:scalar-optimization STAGE=optimization \
+    COMPILE_TIMEOUT=30 RUN_TIMEOUT=120 RUN="$run_cmd" \
+    CODEGEN="$compiler --stage codegen {source} --regalloc linear --opt on -o {output}"
+done
 ```
 
-- `off/on` 对比 O1 与累计效果。衡量单轮收益时比较上一轮和本轮的编译器，保持 runner 和选项一致。记录逐输入及总 cycles，也留意热点退化、汇编体积和编译时间。cycles 文件位于 `target/tests/run-*/optimization-cycles.json`。
+- `--opt on/off` 控制 IR 优化。O9 改的是汇编发射，两种设置都会经过同一个发射器。衡量单轮收益时用相邻版本对照，记录逐输入及总 cycles、热点退化、汇编体积和编译时间。日志位于 `target/tests/run-*/optimization-cycles.json`。[CodeGen 入口](src/main.cpp#L127)
 - 收尾跑完整 `STAGE=codegen`、优化后的 `STAGE=ir` 和官方 `STAGE=optimization`。优化 IR 用 `IR='./build/rxc --stage ir {source} --opt on -o {output}'`。若改变语义接口，再补语义回归。用默认 CLI 验证评测的 CODEGEN 命令。[测试配置](config.mk) · [测试 runner](scripts/test.py)
-- Code Review 为每项准备触发条件、变换前后、一个关键反例和实测结果。阶段结束后把正式结果追加到 `docs/performance.md`，把实现理由记录在设计文档。按 O7、O8、O6.2、O9 的开发顺序，分别核对标量槽读写、聚合字段拆分、多块内联和分支折叠，再以相同输入记录 cycles。
+- Code Review 为每项准备触发条件、变换前后、一个关键反例和实测结果。O9 核对物理寄存器和栈访问，O10 核对表达式及副作用，O11 核对可执行边和常量，O12 核对跳转及 PHI 前驱。阶段结束后把正式结果追加到 `docs/performance.md`，把实现理由记录在设计文档。
