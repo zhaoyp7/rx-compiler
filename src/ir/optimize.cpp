@@ -1,6 +1,7 @@
 #include "ir/optimize.h"
 #include "ir/ir.h"
 #include <algorithm>
+#include <exception>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -839,51 +840,97 @@ bool eliminateSelfTailRecursion(Function &function) {
 }
 
 using InlineValues = std::unordered_map<std::string, std::string>;
-using InlineCandidates = std::unordered_map<std::string, const Function *>;
-bool isInlineCandidate(const Function &function) {
-  const int limit = 32;
-  if (function.isDeclaration || function.blocks.size() != 1) {
+constexpr int InlineGrowthLimit = 128;
+struct InlineCandidate {
+  const Function *callee = nullptr;
+  int returnCount = 0;
+  int growth = 0;
+};
+using InlineCandidates = std::unordered_map<std::string, InlineCandidate>;
+struct InlineSite {
+  InlineValues values;
+  InlineValues labels;
+  std::string continuation;
+  std::string resultSlot;
+};
+struct InlineState {
+  int site = 0;
+  int addedInstructions = 0;
+  std::vector<BasicBlock> blocks;
+  std::vector<Instruction> allocas;
+  InlineValues returnedValues;
+};
+std::vector<std::string> getSroaFields(const std::string &type,
+                                       const std::vector<NamedType> &types);
+bool canInlineSlots(const Function &function,
+                    const std::vector<NamedType> &types);
+bool isInlineCandidate(const Function &function,
+                       const std::vector<NamedType> &types,
+                       InlineCandidate &candidate) {
+  if (function.isDeclaration) {
     return false;
   }
-  const auto &insts = function.blocks.front().insts;
-  if (insts.back().kind != Instruction::Kind::RET || insts.size() - 1 > limit) {
-    return false;
-  }
-  if (integerWidth(function.returnType) == 0 && function.returnType != "void") {
+  if (integerWidth(function.returnType) == 0 && function.returnType != "void" &&
+      getSroaFields(function.returnType, types).empty()) {
     return false;
   }
   for (const auto &param : function.params) {
-    if (integerWidth(param.type) == 0 && param.type != "ptr") {
+    if (integerWidth(param.type) == 0 && param.type != "ptr" &&
+        getSroaFields(param.type, types).empty()) {
       return false;
     }
   }
-  std::vector<std::string> allocas;
-  for (const auto &inst : insts) {
-    if ((inst.kind == Instruction::Kind::LOAD ||
-         inst.kind == Instruction::Kind::STORE) &&
-        integerWidth(inst.type) == 0 && inst.type != "ptr") {
-      return false;
-    } else if (inst.kind == Instruction::Kind::CALL) {
-      return false;
-    } else if (inst.kind == Instruction::Kind::ALLOCA) {
-      allocas.push_back(inst.result);
-    }
-  }
-  if (!allocas.empty()) {
-    ScalarSlots slots = collectScalarSlots(function);
-    for (const auto &name : allocas) {
-      if (slots.find(name) == slots.end()) {
+  int count = 0;
+  int returnCount = 0;
+  bool hasAlloca = false;
+  for (const auto &block : function.blocks) {
+    for (const auto &inst : block.insts) {
+      count++;
+      if ((inst.kind == Instruction::Kind::LOAD ||
+           inst.kind == Instruction::Kind::STORE) &&
+          integerWidth(inst.type) == 0 && inst.type != "ptr" &&
+          getSroaFields(inst.type, types).empty()) {
         return false;
+      } else if (inst.kind == Instruction::Kind::CALL) {
+        return false;
+      } else if (inst.kind == Instruction::Kind::ALLOCA) {
+        hasAlloca = true;
+      } else if (inst.kind == Instruction::Kind::RET) {
+        returnCount++;
       }
     }
   }
+  if (hasAlloca && !canInlineSlots(function, types)) {
+    return false;
+  } else if (returnCount == 0) {
+    return false;
+  }
+  int growth = 0;
+  if (function.blocks.size() == 1) {
+    if (count - 1 > 32) {
+      return false;
+    }
+    growth = std::max(0, count - 2);
+  } else {
+    growth = count;
+    if (returnCount > 1 && function.returnType != "void") {
+      growth += returnCount + 2;
+    }
+  }
+  if (growth > InlineGrowthLimit) {
+    return false;
+  }
+  candidate.callee = &function;
+  candidate.returnCount = returnCount;
+  candidate.growth = growth;
   return true;
 }
 InlineCandidates collectInlineCandidates(const Module &module) {
   InlineCandidates candidates;
   for (const auto &function : module.getFunctions()) {
-    if (isInlineCandidate(function)) {
-      candidates[function.name] = &function;
+    InlineCandidate candidate{&function};
+    if (isInlineCandidate(function, module.getTypes(), candidate)) {
+      candidates[function.name] = candidate;
     }
   }
   return candidates;
@@ -951,55 +998,154 @@ void cloneInlineCall(const Instruction &call, const Function &callee, int site,
     returnedValues[call.result] = ret.operands[0];
   }
 }
+InlineSite prepareInlineSite(const Instruction &call,
+                             const InlineCandidate &candidate, int site) {
+  InlineSite ans;
+  const Function &callee = *candidate.callee;
+  int num = 0;
+  for (int i = 0; i < (int)callee.params.size(); i++) {
+    int st = valueStart(call, i);
+    ans.values["%" + callee.params[i].name] = call.operands[i].substr(st);
+  }
+  for (int b = 0; b < (int)callee.blocks.size(); b++) {
+    const auto &block = callee.blocks[b];
+    ans.labels[block.label] =
+        "inl.bb." + std::to_string(site) + "." + std::to_string(b);
+    for (const auto &inst : block.insts) {
+      if (inst.result == "") {
+        continue;
+      }
+      ans.values[inst.result] =
+          "%inl." + std::to_string(site) + "." + std::to_string(num++);
+    }
+  }
+  ans.continuation = "inl.cont." + std::to_string(site);
+  if (candidate.returnCount > 1 && call.type != "void") {
+    ans.resultSlot = "%inl.ret." + std::to_string(site);
+  }
+  return ans;
+}
+void replaceInlineTargets(Instruction &inst, const InlineValues &labels) {
+  int st = (inst.operands.size() == 1 ? 0 : 1);
+  for (int i = st; i < (int)inst.operands.size(); i++) {
+    inst.operands[i] = labels.at(inst.operands[i]);
+  }
+}
+BasicBlock cloneInlineBlock(const BasicBlock &block, const Instruction &call,
+                            const InlineSite &site, InlineState &state) {
+  BasicBlock ans;
+  ans.label = site.labels.at(block.label);
+  for (const auto &inst : block.insts) {
+    Instruction clone = inst;
+    replaceInlineUses(clone, site.values);
+    if (inst.result != "") {
+      clone.result = site.values.at(inst.result);
+    }
+    if (clone.kind == Instruction::Kind::ALLOCA) {
+      state.allocas.push_back(std::move(clone));
+      continue;
+    } else if (clone.kind == Instruction::Kind::BR) {
+      replaceInlineTargets(clone, site.labels);
+    } else if (clone.kind == Instruction::Kind::RET) {
+      if (call.type != "void") {
+        if (site.resultSlot.empty()) {
+          state.returnedValues[call.result] = clone.operands[0];
+        } else {
+          ans.insts.push_back(
+              Instruction{Instruction::Kind::STORE,
+                          "",
+                          call.type,
+                          "",
+                          {clone.operands[0], site.resultSlot}});
+        }
+      }
+      ans.insts.push_back(
+          Instruction{Instruction::Kind::BR, "", "", "", {site.continuation}});
+      continue;
+    }
+    ans.insts.push_back(std::move(clone));
+  }
+  return ans;
+}
+void cloneInlineRegion(const Instruction &call,
+                       const InlineCandidate &candidate, BasicBlock &current,
+                       InlineState &state) {
+  const Function &callee = *candidate.callee;
+  InlineSite site = prepareInlineSite(call, candidate, state.site);
+  if (!site.resultSlot.empty()) {
+    state.allocas.push_back(Instruction{
+        Instruction::Kind::ALLOCA, site.resultSlot, call.type, "", {}});
+  }
+  std::string target = site.labels.at(callee.blocks.front().label);
+  current.insts.push_back(
+      Instruction{Instruction::Kind::BR, "", "", "", {target}});
+  state.blocks.push_back(std::move(current));
+  for (const auto &block : callee.blocks) {
+    BasicBlock clone = cloneInlineBlock(block, call, site, state);
+    state.blocks.push_back(std::move(clone));
+  }
+  current = BasicBlock{site.continuation};
+  if (!site.resultSlot.empty()) {
+    current.insts.push_back(Instruction{Instruction::Kind::LOAD,
+                                        call.result,
+                                        call.type,
+                                        "",
+                                        {site.resultSlot}});
+  }
+}
 bool inlineCallsInFunction(Function &caller,
                            const InlineCandidates &candidates) {
-  int site = 0;
-  int addedInstructions = 0;
-  InlineValues returnedValues;
-  std::vector<Instruction> allocas;
-  for (int b = 0; b < (int)caller.blocks.size(); b++) {
-    std::vector<Instruction> kept;
-    for (auto &inst : caller.blocks[b].insts) {
-      if (inst.kind != Instruction::Kind::CALL) {
-        kept.push_back(std::move(inst));
+  InlineState state;
+  for (const auto &block : caller.blocks) {
+    BasicBlock cur{block.label};
+    for (const auto &inst : block.insts) {
+      if (inst.kind == Instruction::Kind::ALLOCA) {
+        state.allocas.push_back(inst);
+        continue;
+      } else if (inst.kind != Instruction::Kind::CALL) {
+        cur.insts.push_back(std::move(inst));
         continue;
       }
       auto it = candidates.find(inst.op);
       if (it == candidates.end()) {
-        kept.push_back(std::move(inst));
+        cur.insts.push_back(std::move(inst));
         continue;
       }
-      const Function &callee = *it->second;
-      int bodySize = (int)callee.blocks.front().insts.size() - 1;
-      int growth = (bodySize > 1 ? bodySize - 1 : 0);
-      if (addedInstructions + growth > 128) {
-        kept.push_back(std::move(inst));
+      const InlineCandidate &candidate = it->second;
+      const Function &callee = *it->second.callee;
+      if (state.addedInstructions + candidate.growth > InlineGrowthLimit) {
+        cur.insts.push_back(inst);
         continue;
       }
-      cloneInlineCall(inst, callee, site, kept, allocas, returnedValues);
-      addedInstructions += growth;
-      site++;
+      if (callee.blocks.size() == 1) {
+        cloneInlineCall(inst, callee, state.site, cur.insts, state.allocas, state.returnedValues);
+      } else {
+        cloneInlineRegion(inst, candidate, cur, state);
+      }
+      state.addedInstructions += candidate.growth;
+      state.site++;
     }
-    caller.blocks[b].insts = std::move(kept);
+    state.blocks.push_back(std::move(cur));
   }
-  if (site == 0) {
+  if (state.site == 0) {
     return false;
   }
-  if (!allocas.empty()) {
-    auto &entry = caller.blocks.front();
+  if (!state.allocas.empty()) {
+    auto &entry = state.blocks.front();
     for (auto &inst : entry.insts) {
-      allocas.push_back(std::move(inst));
+      state.allocas.push_back(std::move(inst));
     }
-    entry.insts = std::move(allocas);
+    entry.insts = std::move(state.allocas);
   }
-  for (const auto &entry : returnedValues) {
-    resolveInlineResult(entry.first, returnedValues);
+  for (const auto &entry : state.returnedValues) {
+    resolveInlineResult(entry.first, state.returnedValues);
   }
-  for (auto &block : caller.blocks) {
+  for (auto &block : state.blocks) {
     for (auto &inst : block.insts) {
-      replaceInlineUses(inst, returnedValues);
+      replaceInlineUses(inst, state.returnedValues);
     }
   }
+  caller.blocks = std::move(state.blocks);
   return true;
 }
 
@@ -1105,6 +1251,55 @@ SroaInfo collectSroaDefinitions(const Function &function,
     }
   }
   return ans;
+}
+bool canInlineSlots(const Function &function,
+                    const std::vector<NamedType> &types) {
+  ScalarSlots slots = collectScalarSlots(function);
+  SroaInfo info = collectSroaDefinitions(function, types);
+  for (const auto &inst : function.blocks.front().insts) {
+    if (inst.kind != Instruction::Kind::ALLOCA) {
+      continue;
+    }
+    auto it = slots.find(inst.result);
+    if (it != slots.end()) {
+      continue;
+    }
+    auto root = info.roots.find(inst.result);
+    if (root == info.roots.end() || info.slots[root->second].blocked) {
+      return false;
+    }
+  }
+  for (const auto &block : function.blocks) {
+    for (const auto &inst : block.insts) {
+      for (int i = 0; i < (int)inst.operands.size(); i++) {
+        int st = valueStart(inst, i);
+        if (st == -1) {
+          continue;
+        }
+        std::string token = inst.operands[i].substr(st);
+        auto root = info.roots.find(token);
+        auto part = info.parts.find(token);
+        if (root != info.roots.end()) {
+          if (inst.kind == Instruction::Kind::GEP && i == 0) {
+            continue;
+          } else if (inst.kind == Instruction::Kind::LOAD && i == 0) {
+            continue;
+          } else if (inst.kind == Instruction::Kind::STORE && i == 1) {
+            continue;
+          }
+          return false;
+        } else if (part != info.parts.end()) {
+          if (inst.kind == Instruction::Kind::LOAD && i == 0) {
+            continue;
+          } else if (inst.kind == Instruction::Kind::STORE && i == 1) {
+            continue;
+          }
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }
 void checkSroaUses(const Function &function, SroaInfo &info) {
   for (const auto &block : function.blocks) {

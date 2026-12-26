@@ -1,9 +1,9 @@
 # Rx 编译器性能优化结果记录
 
-`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div`、`tail-recursion-elim` 和 `inline` 为 2026-12-22，`mem2reg` 为 2026-12-23，`sroa` 为 2026-12-26。九轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
+`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div`、`tail-recursion-elim` 和 `inline` 为 2026-12-22，`mem2reg` 为 2026-12-23，`sroa` 和 `advanced-inline` 为 2026-12-26。十轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
 
 每个测试点的得分为 **标准 Rust 参考程序的官方 baseline cycles ÷ 该测试点总 cycles**，保留六位小数。
-B0–O5 的总 cycles 和逐题得分来自 OJ。O6–O8 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
+B0–O5 的总 cycles 和逐题得分来自 OJ。O6、O7、O8 和 O6.2 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
 
 总得分与 13 个测试点得分的几何平均数一致：`exp(sum(ln(得分)) / 13)`。
 
@@ -19,7 +19,8 @@ B0–O5 的总 cycles 和逐题得分来自 OJ。O6–O8 的总 cycles 为本地
 | O5 `tail-recursion-elim`（自尾递归转循环） | `2db596c` | 138,036,992,520 | 71.81% | 0.078514 | OJ |
 | O6 `inline`（小函数内联） | `be177e5` | 135,708,782,823 | 72.28% | 0.080376 | 本地 REIMU，得分折算 |
 | O7 `mem2reg`（标量槽提升） | `46bae1c` | 52,019,783,466 | 89.38% | 0.218525 | 本地 REIMU，得分折算 |
-| O8 `sroa`（聚合对象标量拆分） | 基于 `46bae1c` 的工作区 | 52,019,783,466 | 89.38% | 0.218525 | 本地 REIMU，得分折算 |
+| O8 `sroa`（聚合对象标量拆分） | `f42a09e` | 52,019,783,466 | 89.38% | 0.218525 | 本地 REIMU，得分折算 |
+| O6.2 `advanced-inline`（增强函数内联） | 基于 `f1dca2c` 的工作区 | 46,143,221,319 | 90.58% | 0.252083 | 本地 REIMU，得分折算 |
 
 按用户确认，`0efeab5` 与已测全栈模式结果相同，B0 沿用现有数值；未重新运行该历史版本。
 
@@ -217,3 +218,31 @@ O8 在 Mem2Reg 之前运行，把局部结构体的字段和定长数组的元�
 官方用例本地实测共 **52,019,783,466 cycles**，折算得分 **0.218525**，与 O7 持平。13 个程序生成的优化 IR 和汇编均与 O7 逐字节相同，39 组输入的 cycles 也逐项相同。逐题数据见上方 O7 表格。本轮使用 `--opt on --regalloc linear`，日志为 `target/tests/run-lwezub7v/optimization-cycles.json`。
 
 **本轮实际拆分了 0 个槽。** 其中 12 个程序没有符合条件的聚合槽。常见的 `Vec` 含指针，`Node` 又嵌套了 `Vec`，都超出当前支持范围。只有 [scalar-optimization](../tests/official/optimization/scalar-optimization/acc-scalar-optimization.rx#L42) 找到了 4 个 `State` 槽。其中 3 个涉及整对象传参或返回，剩下的初始化临时槽与它们存在复制关系，因此全部保留。
+
+## 11. O6.2 `advanced-inline`（增强函数内联）
+
+O6.2 把带分支和循环的叶函数展开到调用处，让每条返回路径都接回调用后的代码。按值传入的结构体和定长数组各自保留独立副本。展开后，O8 可以在同一个函数里追踪对象复制并拆分字段，O7 再把这些字段提升为 SSA 值。
+
+本地实测 **13 个程序、39 组输入全部通过**，合计 **46,143,221,319 cycles**，比 O8 减少 **5,876,562,147 cycles（11.30%）**。折算总得分从 **0.218525** 升至 **0.252083**，增加 **0.033558**。按程序统计，4 个程序的 cycles 下降，7 个持平，2 个上升。
+
+- [scalar-optimization](../tests/official/optimization/scalar-optimization/acc-scalar-optimization.rx#L42) 的 cycles 从 6,333,868,103 降至 1,355,223,773，减少 **78.60%**。内联 `update` 后，`_rx_main` 的汇编消除了 1 处 `update` 调用和 4 处 `memmove` 调用。优化 IR 中，循环头用 4 条 PHI 分别传递 `x`、`y`、`z` 和 `flag`，不再整块复制 `State`。
+- [knapsack](../tests/official/optimization/knapsack/acc-knapsack.rx) 的 cycles 减少 **26.82%**。内联 `checksum` 后，主循环可以直接从寄存器取得 `dp` 的地址。REIMU 记录的 large 输入访存指令数从 16,740,790 降至 11,212,728。
+- `matrix-multiply` 和 `jacobi-stencil` 也内联了 `checksum`，但 cycles 分别增加 **0.12%** 和 **0.03%**。
+
+| 主题 | small cycles（本地） | large cycles（本地） | large-variant cycles（本地） | 总 cycles（本地） | 官方 baseline cycles | 折算得分 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| floyd-warshall | 290,915 | 775,031,979 | 1,631,614,003 | 2,406,936,897 | 1,069,539,147 | 0.444357 |
+| graph-bfs | 927,265 | 1,503,461,429 | 3,006,222,637 | 4,510,611,331 | 1,354,773,898 | 0.300353 |
+| integer-mixing | 7,486 | 214,315,115 | 257,179,701 | 471,502,302 | 115,505,377 | 0.244973 |
+| jacobi-stencil | 442,038 | 2,606,647,863 | 5,616,192,717 | 8,223,282,618 | 2,058,954,965 | 0.250381 |
+| knapsack | 876,850 | 951,375,784 | 1,450,564,381 | 2,402,817,015 | 1,080,726,686 | 0.449775 |
+| large-control-flow | 306,585 | 155,871,492 | 194,839,741 | 351,017,818 | 43,802,992 | 0.124789 |
+| live-state-calls | 286,395 | 626,893,563 | 941,247,523 | 1,568,427,481 | 828,040,792 | 0.527943 |
+| loop-state-merges | 215,385 | 3,112,007,976 | 3,733,836,071 | 6,846,059,432 | 290,162,201 | 0.042384 |
+| matrix-multiply | 235,153 | 1,499,805,084 | 2,894,911,070 | 4,394,951,307 | 1,087,539,993 | 0.247452 |
+| merge-sort | 407,569 | 1,816,849,387 | 3,809,924,637 | 5,627,181,593 | 3,935,541,751 | 0.699381 |
+| prime-sieve | 162,782 | 847,339,352 | 1,704,209,306 | 2,551,711,440 | 734,530,185 | 0.287858 |
+| recursive-heap-tree | 587,060 | 1,810,898,269 | 3,622,012,983 | 5,433,498,312 | 3,286,632,162 | 0.604883 |
+| scalar-optimization | 16,087 | 616,003,855 | 739,203,831 | 1,355,223,773 | 72,606,149 | 0.053575 |
+
+本轮使用 `--opt on --regalloc linear`，本地逐输入日志为 `target/tests/run-mmrt_zfs/optimization-cycles.json`。
