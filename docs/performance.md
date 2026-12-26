@@ -1,9 +1,9 @@
 # Rx 编译器性能优化结果记录
 
-`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div`、`tail-recursion-elim` 和 `inline` 为 2026-12-22，`mem2reg` 为 2026-12-23，`sroa`、`advanced-inline`、`reg-emit`、`instcombine` 和 `sccp` 为 2026-12-26。十三轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
+`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div`、`tail-recursion-elim` 和 `inline` 为 2026-12-22，`mem2reg` 为 2026-12-23，`sroa`、`advanced-inline`、`reg-emit`、`instcombine` 和 `sccp` 为 2026-12-26，`remat` 为 2026-12-27。十四轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
 
 每个测试点的得分为 **标准 Rust 参考程序的官方 baseline cycles ÷ 该测试点总 cycles**，保留六位小数。
-B0–O5 的总 cycles 和逐题得分来自 OJ。O6、O7、O8、O6.2、O9、O10 和 O11 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
+B0–O5 的总 cycles 和逐题得分来自 OJ。O6、O7、O8、O6.2、O9、O10、O11 和 O12 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
 
 总得分与 13 个测试点得分的几何平均数一致：`exp(sum(ln(得分)) / 13)`。
 
@@ -23,7 +23,8 @@ B0–O5 的总 cycles 和逐题得分来自 OJ。O6、O7、O8、O6.2、O9、O10 
 | O6.2 `advanced-inline`（增强函数内联） | `e6220a1` | 46,143,221,319 | 90.58% | 0.252083 | 本地 REIMU，得分折算 |
 | O9 `reg-emit`（直接使用物理寄存器发射汇编） | `ef9dc87` | 42,077,250,466 | 91.41% | 0.294106 | 本地 REIMU，得分折算 |
 | O10 `instcombine`（指令合并与代数化简） | `a873707` | 42,065,630,263 | 91.41% | 0.294329 | 本地 REIMU，得分折算 |
-| O11 `sccp`（稀疏条件常量传播） | 基于 `a873707` 的工作区 | 42,065,630,263 | 91.41% | 0.294329 | 本地 REIMU，得分折算 |
+| O11 `sccp`（稀疏条件常量传播） | `61d8d57` | 42,065,630,263 | 91.41% | 0.294329 | 本地 REIMU，得分折算 |
+| O12 `remat`（重新物化） | 基于 `c03535e` 的工作区 | 38,461,499,610 | 92.14% | 0.312982 | 本地 REIMU，得分折算 |
 
 按用户确认，`0efeab5` 与已测全栈模式结果相同，B0 沿用现有数值；未重新运行该历史版本。
 
@@ -316,3 +317,31 @@ O11 在 InstCombine 之后根据分支条件判断哪些路径可能执行。合
 以 [scalar-optimization](../tests/official/optimization/scalar-optimization/acc-scalar-optimization.rx#L21) 为例，`s.flag` 初始为 `true`，下一轮却取决于新算出的 `s.z` 的奇偶，所以不能把每一轮都改成走真分支。全套用例最终只找到两条结果恒为零的加法，分别位于 `update` 和内联后的 `_rx_main`。O10 已替换它们的全部用途，O3 原本就会删除这两条指令。
 
 本轮使用 `--opt on --regalloc linear`。O11 逐输入日志为 `target/tests/run-b1e7jvzb/optimization-cycles.json`，O10 对照日志为 `target/tests/run-nlidnsja/optimization-cycles.json`。
+
+## 15. O12 `remat`（重新物化）
+
+O12 在线性扫描结束后，找出只定义一次、没有分到物理寄存器的固定栈地址和立即数。使用这些值时，直接计算地址或生成常量，省去单独保存它们的栈槽和相应的读写。原始栈对象仍然保留。
+
+本地实测 **13 个程序、39 组输入全部通过**，合计 **38,461,499,610 cycles**，比 O11 减少 **3,604,130,653 cycles（8.57%）**。折算总得分从 **0.294329** 升至 **0.312982**，增加 **0.018653（6.34%）**。15 组输入的 cycles 下降，另外 24 组不变。
+
+- **收益集中在三个程序。** `graph-bfs`、`jacobi-stencil` 和 `matrix-multiply` 的 cycles 分别下降 27.21%、22.14% 和 19.95%，合计贡献本轮节省量的 **98.80%**。`merge-sort` 和 `recursive-heap-tree` 分别下降 0.72% 和 0.12%。其余 8 个程序的汇编与 O11 逐字节相同。
+- **哪些值被重建？** 统计 13 个程序的寄存器分配结果，共有 11 个虚拟寄存器满足条件，全部由 `FrameAddr` 定义。前三个程序各 3 个，后两个各 1 个。`LoadImm` 没有命中。[矩阵乘法的内层循环](../tests/official/optimization/matrix-multiply/acc-matrix-multiply.rx#L39) 每轮用两条 `addi` 计算 `a`、`b` 的地址，`lw` 从 8 条减到 6 条。剩下的 6 条分别读取两次 `n`、两个数据指针和两个矩阵元素。
+- **总 cycles 为什么下降 8.57%？** 39 组输入的访存次数从 594,067,142 降至 536,859,501，减少 **57,207,641 次（9.63%）**。按 [REIMU 默认权重](../vendor/REIMU/include/config/counter.h#L23)，少执行的访存节省 3,661,289,024 cycles，新增的简单指令消耗 57,158,371 cycles，两者相减与实测降幅一致。[循环状态轮换](../tests/official/optimization/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx#L19) 需要保存随迭代变化的值，O12 没有找到可重建的溢出值，访存次数仍为 93,319,416。
+
+| 主题 | small cycles（本地） | large cycles（本地） | large-variant cycles（本地） | 总 cycles（本地） | 官方 baseline cycles | 折算得分 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| floyd-warshall | 257,542 | 669,265,686 | 1,408,174,369 | 2,077,697,597 | 1,069,539,147 | 0.514771 |
+| graph-bfs | 724,798 | 992,311,131 | 1,984,143,018 | 2,977,178,947 | 1,354,773,898 | 0.455053 |
+| integer-mixing | 5,141 | 101,065,427 | 121,278,821 | 222,349,389 | 115,505,377 | 0.519477 |
+| jacobi-stencil | 331,834 | 1,823,898,502 | 3,927,998,320 | 5,752,228,656 | 2,058,954,965 | 0.357940 |
+| knapsack | 787,147 | 831,213,449 | 1,267,074,875 | 2,099,075,471 | 1,080,726,686 | 0.514858 |
+| large-control-flow | 240,458 | 121,863,941 | 152,329,470 | 274,433,869 | 43,802,992 | 0.159612 |
+| live-state-calls | 280,533 | 613,255,351 | 920,770,671 | 1,534,306,555 | 828,040,792 | 0.539684 |
+| loop-state-merges | 202,291 | 2,924,854,055 | 3,509,326,859 | 6,434,383,205 | 290,162,201 | 0.045096 |
+| matrix-multiply | 187,509 | 1,112,631,197 | 2,144,954,996 | 3,257,773,702 | 1,087,539,993 | 0.333829 |
+| merge-sort | 378,179 | 1,664,496,315 | 3,488,591,542 | 5,153,466,036 | 3,935,541,751 | 0.763669 |
+| prime-sieve | 151,431 | 781,849,555 | 1,571,900,150 | 2,353,901,136 | 734,530,185 | 0.312048 |
+| recursive-heap-tree | 556,372 | 1,722,241,182 | 3,444,685,583 | 5,167,483,137 | 3,286,632,162 | 0.636022 |
+| scalar-optimization | 14,266 | 526,003,834 | 631,203,810 | 1,157,221,910 | 72,606,149 | 0.062742 |
+
+本轮使用 `--opt on --regalloc linear`。O12 逐输入日志为 `target/tests/run-bq5jfobd/optimization-cycles.json`，O11 对照日志为 `target/tests/run-b1e7jvzb/optimization-cycles.json`。两版 13 个程序的优化 IR 逐字节相同。

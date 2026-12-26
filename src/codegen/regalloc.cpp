@@ -43,7 +43,33 @@ void touchInterval(LiveInterval &interval, int position) {
 bool cmp(LiveInterval a, LiveInterval b) {
   return (a.start == b.start ? a.value < b.value : a.start < b.start);
 }
+void collectRematInfo(const MFunction &function, RegisterAllocation &alloc) {
+  std::vector<int> defCount(function.vregs.size(), 0);
+  for (const auto &block : function.blocks) {
+    for (const auto &inst : block.instructions) {
+      if (inst.result != InvalidVReg) {
+        defCount[inst.result]++;
+      }
+    }
+  }
+  for (const auto &block : function.blocks) {
+    for (const auto &inst : block.instructions) {
+      if (inst.opcode != MOpcode::FrameAddr &&
+          inst.opcode != MOpcode::LoadImm) {
+        continue;
+      }
+      VReg value = inst.result;
+      if (alloc.registers[value] != PhysReg::Invalid || defCount[value] != 1) {
+        continue;
+      }
+      alloc.remat[value] = RematInfo{inst.opcode, inst.operands[0]};
+    }
+  }
+}
 } // namespace
+bool RegisterAllocation::canRematerialize(VReg value) const {
+  return (remat[value].opcode != MOpcode::Invalid);
+}
 std::vector<BlockLiveness> analyzeLiveness(const MFunction &function) {
   std::vector<BlockLiveness> blocks(function.blocks.size());
   bool changed = true;
@@ -126,6 +152,7 @@ RegisterAllocation allocateRegisters(const MFunction &function,
                                      AllocationMode mode) {
   RegisterAllocation ans;
   ans.registers.resize(function.vregs.size());
+  ans.remat.resize(function.vregs.size());
   for (auto &reg : ans.registers) {
     reg = PhysReg::Invalid;
   }
@@ -188,6 +215,7 @@ RegisterAllocation allocateRegisters(const MFunction &function,
       ans.usedCalleeSaved.push_back(reg);
     }
   }
+  collectRematInfo(function, ans);
   return ans;
 }
 } // namespace rx::codegen

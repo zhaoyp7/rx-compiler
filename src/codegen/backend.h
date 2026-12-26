@@ -44,6 +44,7 @@ private:
   bool emitInstruction(const MFunction &function, const FrameLayout &frame,
                        const MInstruction &instruction, int functionIndex);
   void emitLoadWord(PhysReg destination, int offset);
+  void emitLoadImm(PhysReg destination, std::uint32_t bits);
   void emitStoreWord(PhysReg source, int offset);
   void emitFrameAddress(PhysReg destination, int offset);
   void emitAdjustStack(int amount);

@@ -80,7 +80,8 @@ void computeFrame(const MFunction &function,
     cur += object.size;
   }
   for (int i = 1; i < (int)function.vregs.size(); i++) {
-    if (allocation.registers[i] == PhysReg::Invalid) {
+    if (allocation.registers[i] == PhysReg::Invalid &&
+        !allocation.canRematerialize(i)) {
       cur = alignTo(cur, 4);
       res.spillOffsets[i] = cur;
       cur += 4;
@@ -126,12 +127,23 @@ bool AssemblyEmitter::emit(const MModule &module) {
 void AssemblyEmitter::loadVReg(const FrameLayout &frame, VReg value,
                                PhysReg destination) {
   PhysReg source = allocation.registers[value];
-  if (source == PhysReg::Invalid) {
+  if (source != PhysReg::Invalid) {
+    if (source != destination) {
+      out << "  mv " << registerName(destination) << ", "
+          << registerName(source) << '\n';
+    }
+  } else if (allocation.canRematerialize(value)) {
+    const RematInfo &info = allocation.remat[value];
+    if (info.opcode == MOpcode::FrameAddr) {
+      int object = info.operand.index;
+      int offset = frame.objectOffsets[object];
+      emitFrameAddress(destination, offset);
+    } else if (info.opcode == MOpcode::LoadImm) {
+      emitLoadImm(destination, info.operand.bits);
+    }
+  } else {
     int offest = frame.spillOffsets[value];
     emitLoadWord(destination, offest);
-  } else if (source != destination) {
-    out << "  mv " << registerName(destination) << ", " << registerName(source)
-        << '\n';
   }
 }
 void AssemblyEmitter::storeVReg(const FrameLayout &frame, VReg value,
@@ -194,6 +206,10 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
                                       const MInstruction &instruction,
                                       int functionIndex) {
   auto op = instruction.opcode;
+  if (instruction.result != InvalidVReg &&
+      allocation.canRematerialize(instruction.result)) {
+    return true;
+  }
   const char *binary = binaryMnemonic(op);
   if (binary != nullptr) {
     PhysReg lhs = readVReg(frame, instruction.operands[0].index, PhysReg::T0);
@@ -203,12 +219,8 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
         << registerName(lhs) << ", " << registerName(rhs) << '\n';
     storeVReg(frame, instruction.result, rd);
   } else if (op == MOpcode::LoadImm) {
-    std::int64_t bits = instruction.operands[0].bits;
-    if (bits >= 0x80000000) {
-      bits -= (1ll << 32);
-    }
     PhysReg rd = resultReg(instruction.result, PhysReg::T0);
-    out << "li " << registerName(rd) << ", " << bits << '\n';
+    emitLoadImm(rd, instruction.operands[0].bits);
     storeVReg(frame, instruction.result, rd);
   } else if (op == MOpcode::Copy) {
     emitCopy(frame, instruction.result, instruction.operands[0].index);
@@ -295,6 +307,13 @@ void AssemblyEmitter::emitLoadWord(PhysReg destination, int offset) {
     out << "  lw " << registerName(destination) << ", 0(t6)\n";
   }
 }
+void AssemblyEmitter::emitLoadImm(PhysReg destination, std::uint32_t bits) {
+  std::int64_t value = bits;
+  if (bits >= 0x80000000) {
+    value -= (1ll << 32);
+  }
+  out << "li " << registerName(destination) << ", " << value << '\n';
+}
 void AssemblyEmitter::emitStoreWord(PhysReg source, int offset) {
   if (offset >= -2048 && offset <= 2047) {
     out << "  sw " << registerName(source) << ", " << offset << "(sp)\n";
@@ -310,8 +329,7 @@ PhysReg AssemblyEmitter::readVReg(const FrameLayout &frame, VReg value,
   if (reg != PhysReg::Invalid) {
     return reg;
   } else {
-    int offset = frame.spillOffsets[value];
-    emitLoadWord(scratch, offset);
+    loadVReg(frame, value, scratch);
     return scratch;
   }
 }

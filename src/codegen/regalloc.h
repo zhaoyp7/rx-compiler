@@ -18,10 +18,16 @@ struct LiveInterval {
   int start = -1;
   int end = -1;
 };
+struct RematInfo {
+  MOpcode opcode = MOpcode::Invalid;
+  MOperand operand;
+};
 struct RegisterAllocation {
   std::vector<PhysReg> registers;
   std::vector<PhysReg> usedCalleeSaved;
   std::vector<LiveInterval> intervals;
+  std::vector<RematInfo> remat;
+  bool canRematerialize(VReg value) const;
 };
 std::vector<BlockLiveness> analyzeLiveness(const MFunction &function);
 std::vector<LiveInterval>
