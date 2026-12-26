@@ -1003,6 +1003,273 @@ bool inlineCallsInFunction(Function &caller,
   return true;
 }
 
+struct SroaSlot {
+  std::vector<std::string> fields;
+  std::vector<int> copies;
+  bool blocked = false;
+};
+struct SroaPart {
+  int slot;
+  int index;
+};
+struct SroaInfo {
+  std::vector<SroaSlot> slots;
+  std::unordered_map<std::string, int> roots;
+  std::unordered_map<std::string, SroaPart> parts;
+  std::unordered_map<std::string, int> sources;
+};
+std::vector<std::string> getSroaFields(const std::string &type,
+                                       const std::vector<NamedType> &types) {
+  if (type.find("%struct.") == 0) {
+    for (const auto &item : types) {
+      if (item.name == type) {
+        for (const auto &field : item.fields) {
+          if (integerWidth(field) == 0) {
+            return std::vector<std::string>();
+          }
+        }
+        return item.fields;
+      }
+    }
+  } else if (type[0] == '[') {
+    int pos = type.find(" x ");
+    std::string len = type.substr(1, pos - 1);
+    std::string elem = type.substr(pos + 3, type.size() - pos - 4);
+    std::int64_t count = std::stoll(len);
+    if (integerWidth(elem) == 0 || count > 64) {
+      return std::vector<std::string>();
+    }
+    return std::vector<std::string>(count, elem);
+  }
+  return std::vector<std::string>();
+}
+int getSroaIndex(const Instruction &inst, int count) {
+  if (inst.operands.size() != 3 || inst.operands[1] != "i32 0") {
+    return -1;
+  }
+  int st = valueStart(inst, 2);
+  std::string token = inst.operands[2].substr(st);
+  if (token[0] == '%') {
+    return -1;
+  }
+  std::int64_t idx = std::stoll(token);
+  if (idx < 0 || idx >= count) {
+    return -1;
+  }
+  return idx;
+}
+std::string sroaSlotName(int slot, int index) {
+  return "%sroa.slot." + std::to_string(slot) + '.' + std::to_string(index);
+}
+std::string sroaValueName(const std::string &result, int index) {
+  return "%sroa.val." + result.substr(1) + '.' + std::to_string(index);
+}
+SroaInfo collectSroaDefinitions(const Function &function,
+                                const std::vector<NamedType> &types) {
+  SroaInfo ans;
+  for (const auto &inst : function.blocks.front().insts) {
+    if (inst.kind != Instruction::Kind::ALLOCA) {
+      continue;
+    }
+    auto fields = getSroaFields(inst.type, types);
+    if (fields.empty()) {
+      continue;
+    }
+    int id = ans.slots.size();
+    ans.roots[inst.result] = id;
+    ans.slots.push_back(SroaSlot{std::move(fields)});
+  }
+  for (const auto &block : function.blocks) {
+    for (const auto &inst : block.insts) {
+      if (inst.kind != Instruction::Kind::GEP &&
+          inst.kind != Instruction::Kind::LOAD) {
+        continue;
+      }
+      auto it = ans.roots.find(inst.operands[0]);
+      if (it == ans.roots.end()) {
+        continue;
+        ;
+      }
+      int id = it->second;
+      if (inst.kind == Instruction::Kind::GEP) {
+        int sz = ans.slots[id].fields.size();
+        int idx = getSroaIndex(inst, sz);
+        if (idx == -1) {
+          ans.slots[id].blocked = true;
+        } else {
+          ans.parts[inst.result] = SroaPart{id, idx};
+        }
+      } else if (inst.kind == Instruction::Kind::LOAD) {
+        ans.sources[inst.result] = id;
+      }
+    }
+  }
+  return ans;
+}
+void checkSroaUses(const Function &function, SroaInfo &info) {
+  for (const auto &block : function.blocks) {
+    for (const auto &inst : block.insts) {
+      if (inst.kind == Instruction::Kind::STORE) {
+        auto src = info.sources.find(inst.operands[0]);
+        auto dst = info.roots.find(inst.operands[1]);
+        if (src != info.sources.end() && dst != info.roots.end()) {
+          int u = src->second, v = dst->second;
+          info.slots[u].copies.push_back(v);
+          info.slots[v].copies.push_back(u);
+          continue;
+        }
+      }
+      for (int i = 0; i < (int)inst.operands.size(); i++) {
+        int st = valueStart(inst, i);
+        if (st == -1) {
+          continue;
+        }
+        std::string token = inst.operands[i].substr(st);
+        auto root = info.roots.find(token);
+        auto part = info.parts.find(token);
+        auto source = info.sources.find(token);
+        if (root != info.roots.end()) {
+          if (inst.kind == Instruction::Kind::GEP && i == 0) {
+            continue;
+          } else if (inst.kind == Instruction::Kind::LOAD && i == 0) {
+            continue;
+          }
+          info.slots[root->second].blocked = true;
+        } else if (part != info.parts.end()) {
+          if (inst.kind == Instruction::Kind::LOAD && i == 0) {
+            continue;
+          } else if (inst.kind == Instruction::Kind::STORE && i == 1) {
+            continue;
+          }
+          info.slots[part->second.slot].blocked = true;
+        } else if (source != info.sources.end()) {
+          info.slots[source->second].blocked = true;
+        }
+      }
+    }
+  }
+}
+void propagateBlockedSlots(std::vector<SroaSlot> &slots) {
+  std::vector<int> pending;
+  for (int i = 0; i < (int)slots.size(); i++) {
+    if (slots[i].blocked) {
+      pending.push_back(i);
+    }
+  }
+  while (!pending.empty()) {
+    int k = pending.back();
+    pending.pop_back();
+    for (auto v : slots[k].copies) {
+      if (!slots[v].blocked) {
+        slots[v].blocked = true;
+        pending.push_back(v);
+      }
+    }
+  }
+}
+void rewriteSroaInstruction(Instruction &inst, const SroaInfo &info,
+                            std::vector<Instruction> &kept) {
+  if (inst.kind == Instruction::Kind::ALLOCA) {
+    auto it = info.roots.find(inst.result);
+    if (it != info.roots.end()) {
+      int id = it->second;
+      const auto &slot = info.slots[id];
+      if (!slot.blocked) {
+        for (int i = 0; i < (int)slot.fields.size(); i++) {
+          std::string name = sroaSlotName(id, i);
+          std::string type = slot.fields[i];
+          kept.push_back(
+              Instruction{Instruction::Kind::ALLOCA, name, type, "", {}});
+        }
+        return;
+      }
+    }
+  } else if (inst.kind == Instruction::Kind::GEP) {
+    auto it = info.parts.find(inst.result);
+    if (it != info.parts.end()) {
+      int id = it->second.slot;
+      if (!info.slots[id].blocked) {
+        return;
+      }
+    }
+  } else if (inst.kind == Instruction::Kind::LOAD) {
+    auto part = info.parts.find(inst.operands[0]);
+    if (part != info.parts.end()) {
+      int id = part->second.slot;
+      int index = part->second.index;
+      if (!info.slots[id].blocked) {
+        inst.operands[0] = sroaSlotName(id, index);
+      }
+    } else {
+      auto source = info.sources.find(inst.result);
+      if (source != info.sources.end()) {
+        int id = source->second;
+        const auto &slot = info.slots[id];
+        if (!info.slots[id].blocked) {
+          for (int i = 0; i < (int)slot.fields.size(); i++) {
+            std::string addr = sroaSlotName(id, i);
+            std::string value = sroaValueName(inst.result, i);
+            std::string type = slot.fields[i];
+            kept.push_back(
+                Instruction{Instruction::Kind::LOAD, value, type, "", {addr}});
+          }
+          return;
+        }
+      }
+    }
+  } else if (inst.kind == Instruction::Kind::STORE) {
+    auto part = info.parts.find(inst.operands[1]);
+    if (part != info.parts.end()) {
+      int id = part->second.slot;
+      int index = part->second.index;
+      if (!info.slots[id].blocked) {
+        inst.operands[1] = sroaSlotName(id, index);
+      }
+    } else {
+      auto root = info.roots.find(inst.operands[1]);
+      if (root != info.roots.end()) {
+        int id = root->second;
+        const auto &slot = info.slots[id];
+        if (!info.slots[id].blocked) {
+          for (int i = 0; i < (int)slot.fields.size(); i++) {
+            std::string addr = sroaSlotName(id, i);
+            std::string value = sroaValueName(inst.operands[0], i);
+            std::string type = slot.fields[i];
+            kept.push_back(Instruction{
+                Instruction::Kind::STORE, "", type, "", {value, addr}});
+          }
+          return;
+        }
+      }
+    }
+  }
+  kept.push_back(std::move(inst));
+}
+bool splitAggregateSlots(Function &function,
+                         const std::vector<NamedType> &types) {
+  SroaInfo info = collectSroaDefinitions(function, types);
+  if (info.slots.empty()) {
+    return false;
+  }
+  checkSroaUses(function, info);
+  propagateBlockedSlots(info.slots);
+  bool flag = false;
+  for (const auto &slot : info.slots) {
+    flag |= !slot.blocked;
+  }
+  if (!flag) {
+    return false;
+  }
+  for (auto &block : function.blocks) {
+    std::vector<Instruction> kept;
+    for (auto &inst : block.insts) {
+      rewriteSroaInstruction(inst, info, kept);
+    }
+    block.insts = std::move(kept);
+  }
+  return true;
+}
+
 using PromotionSlotIds = std::unordered_map<std::string, int>;
 struct PromotionSlot {
   std::string name;
@@ -1352,7 +1619,12 @@ void optimizeModule(Module &module) {
     }
   }
   for (Function &function : module.getFunctions()) {
-    if (!function.isDeclaration && promoteScalarSlots(function)) {
+    if (function.isDeclaration) {
+      continue;
+    }
+    bool split = splitAggregateSlots(function, module.getTypes());
+    bool promoted = promoteScalarSlots(function);
+    if (split || promoted) {
       eliminateDeadCode(function);
     }
   }

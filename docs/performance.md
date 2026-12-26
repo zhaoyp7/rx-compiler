@@ -1,9 +1,9 @@
 # Rx 编译器性能优化结果记录
 
-`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div`、`tail-recursion-elim` 和 `inline` 为 2026-12-22，`mem2reg` 为 2026-12-23。八轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
+`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div`、`tail-recursion-elim` 和 `inline` 为 2026-12-22，`mem2reg` 为 2026-12-23，`sroa` 为 2026-12-26。九轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
 
 每个测试点的得分为 **标准 Rust 参考程序的官方 baseline cycles ÷ 该测试点总 cycles**，保留六位小数。
-B0–O5 的总 cycles 和逐题得分来自 OJ。O6 和 O7 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
+B0–O5 的总 cycles 和逐题得分来自 OJ。O6–O8 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
 
 总得分与 13 个测试点得分的几何平均数一致：`exp(sum(ln(得分)) / 13)`。
 
@@ -18,7 +18,8 @@ B0–O5 的总 cycles 和逐题得分来自 OJ。O6 和 O7 的总 cycles 为本�
 | O4 `const-div`（常量除法与取余） | `fc9e9f3` | 138,036,992,520 | 71.81% | 0.078514 | OJ |
 | O5 `tail-recursion-elim`（自尾递归转循环） | `2db596c` | 138,036,992,520 | 71.81% | 0.078514 | OJ |
 | O6 `inline`（小函数内联） | `be177e5` | 135,708,782,823 | 72.28% | 0.080376 | 本地 REIMU，得分折算 |
-| O7 `mem2reg`（标量槽提升） | 基于 `be177e5` 的工作区 | 52,019,783,466 | 89.38% | 0.218525 | 本地 REIMU，得分折算 |
+| O7 `mem2reg`（标量槽提升） | `46bae1c` | 52,019,783,466 | 89.38% | 0.218525 | 本地 REIMU，得分折算 |
+| O8 `sroa`（聚合对象标量拆分） | 基于 `46bae1c` 的工作区 | 52,019,783,466 | 89.38% | 0.218525 | 本地 REIMU，得分折算 |
 
 按用户确认，`0efeab5` 与已测全栈模式结果相同，B0 沿用现有数值；未重新运行该历史版本。
 
@@ -208,3 +209,11 @@ O7 把地址未外露的标量槽提升为 SSA 值，直接使用对应的写入
 | scalar-optimization | 61,037 | 2,879,003,545 | 3,454,803,521 | 6,333,868,103 | 72,606,149 | 0.011463 |
 
 本轮使用 `--opt on --regalloc linear`，本地逐输入日志为 `target/tests/run-bergaucu/optimization-cycles.json`。
+
+## 10. O8 `sroa`（聚合对象标量拆分）
+
+O8 在 Mem2Reg 之前运行，把局部结构体的字段和定长数组的元素拆成独立的标量槽。复制整个对象时，先在原来的读取位置保存各个成员的值，再写入目标槽。这样即使之后修改了原对象，副本也能保留复制时的值。随后 O7 把这些标量槽提升为 SSA 值。
+
+官方用例本地实测共 **52,019,783,466 cycles**，折算得分 **0.218525**，与 O7 持平。13 个程序生成的优化 IR 和汇编均与 O7 逐字节相同，39 组输入的 cycles 也逐项相同。逐题数据见上方 O7 表格。本轮使用 `--opt on --regalloc linear`，日志为 `target/tests/run-lwezub7v/optimization-cycles.json`。
+
+**本轮实际拆分了 0 个槽。** 其中 12 个程序没有符合条件的聚合槽。常见的 `Vec` 含指针，`Node` 又嵌套了 `Vec`，都超出当前支持范围。只有 [scalar-optimization](../tests/official/optimization/scalar-optimization/acc-scalar-optimization.rx#L42) 找到了 4 个 `State` 槽。其中 3 个涉及整对象传参或返回，剩下的初始化临时槽与它们存在复制关系，因此全部保留。
