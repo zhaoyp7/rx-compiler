@@ -1118,7 +1118,8 @@ bool inlineCallsInFunction(Function &caller,
         continue;
       }
       if (callee.blocks.size() == 1) {
-        cloneInlineCall(inst, callee, state.site, cur.insts, state.allocas, state.returnedValues);
+        cloneInlineCall(inst, callee, state.site, cur.insts, state.allocas,
+                        state.returnedValues);
       } else {
         cloneInlineRegion(inst, candidate, cur, state);
       }
@@ -1747,6 +1748,94 @@ void renamePromotedSlots(int block, Function &function, const PromotionCfg &cfg,
     values[*it].pop_back();
   }
 }
+void applyReplacements(Function &function, InlineValues &replacements) {
+  for (const auto &entry : replacements) {
+    resolveInlineResult(entry.first, replacements);
+  }
+  for (auto &block : function.blocks) {
+    for (auto &inst : block.insts) {
+      replaceInlineUses(inst, replacements);
+    }
+  }
+}
+std::string simplifyBinary(const Instruction &inst, int width) {
+  const auto &op = inst.op;
+  const auto &lhs = inst.operands[0];
+  const auto &rhs = inst.operands[1];
+  std::string zero = formatIntConstant(IntConstant{width, 0});
+  std::string one = formatIntConstant(IntConstant{width, 1});
+  if (op == "add" || op == "or") {
+    if (rhs == zero) {
+      return lhs;
+    } else if (lhs == zero) {
+      return rhs;
+    }
+  } else if (op == "sub") {
+    if (rhs == zero) {
+      return lhs;
+    }
+  } else if (op == "mul") {
+    if (lhs == zero || rhs == zero) {
+      return zero;
+    } else if (lhs == one) {
+      return rhs;
+    } else if (rhs == one) {
+      return lhs;
+    }
+  } else if (op == "and") {
+    if (lhs == zero || rhs == zero) {
+      return zero;
+    }
+  } else if (op == "xor") {
+    if (lhs == rhs) {
+      return zero;
+    }
+  }
+  return "";
+}
+std::string simplifyInstruction(const Instruction &inst) {
+  if (inst.kind != Instruction::Kind::BINARY &&
+      inst.kind != Instruction::Kind::ICMP &&
+      inst.kind != Instruction::Kind::CAST) {
+    return "";
+  }
+  int width = integerWidth(inst.type);
+  if (width == 0) {
+    return "";
+  }
+  IntConstant folded = evaluateScalar(inst, KnownValues{});
+  if (folded.width != 0) {
+    return formatIntConstant(folded);
+  }
+  if (inst.kind == Instruction::Kind::BINARY) {
+    return simplifyBinary(inst, width);
+  }
+  return "";
+}
+bool combineInstructions(Function &function) {
+  InlineValues replacements;
+  while (true) {
+    int sz = replacements.size();
+    for (const auto &block : function.blocks) {
+      for (const auto &inst : block.insts) {
+        if (inst.result == "") {
+          continue;
+        } else if (replacements.find(inst.result) != replacements.end()) {
+          continue;
+        }
+        std::string res = simplifyInstruction(inst);
+        if (res != "") {
+          replacements[inst.result] = res;
+        }
+      }
+    }
+    if (replacements.size() == sz) {
+      break;
+    }
+    applyReplacements(function, replacements);
+  }
+  return !replacements.empty();
+}
 bool promoteScalarSlots(Function &function) {
   const auto slots = collectPromotionSlots(function);
   if (slots.empty()) {
@@ -1781,14 +1870,7 @@ bool promoteScalarSlots(Function &function) {
     }
     insts = std::move(withPhis);
   }
-  for (const auto &entry : replacements) {
-    resolveInlineResult(entry.first, replacements);
-  }
-  for (auto &block : function.blocks) {
-    for (auto &inst : block.insts) {
-      replaceInlineUses(inst, replacements);
-    }
-  }
+  applyReplacements(function, replacements);
   return true;
 }
 
@@ -1819,7 +1901,8 @@ void optimizeModule(Module &module) {
     }
     bool split = splitAggregateSlots(function, module.getTypes());
     bool promoted = promoteScalarSlots(function);
-    if (split || promoted) {
+    bool combined = combineInstructions(function);
+    if (split || promoted || combined) {
       eliminateDeadCode(function);
     }
   }
