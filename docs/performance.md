@@ -1,9 +1,9 @@
 # Rx 编译器性能优化结果记录
 
-`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div`、`tail-recursion-elim` 和 `inline` 为 2026-12-22，`mem2reg` 为 2026-12-23，`sroa`、`advanced-inline`、`reg-emit` 和 `instcombine` 为 2026-12-26。十二轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
+`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div`、`tail-recursion-elim` 和 `inline` 为 2026-12-22，`mem2reg` 为 2026-12-23，`sroa`、`advanced-inline`、`reg-emit`、`instcombine` 和 `sccp` 为 2026-12-26。十三轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
 
 每个测试点的得分为 **标准 Rust 参考程序的官方 baseline cycles ÷ 该测试点总 cycles**，保留六位小数。
-B0–O5 的总 cycles 和逐题得分来自 OJ。O6、O7、O8、O6.2、O9 和 O10 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
+B0–O5 的总 cycles 和逐题得分来自 OJ。O6、O7、O8、O6.2、O9、O10 和 O11 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
 
 总得分与 13 个测试点得分的几何平均数一致：`exp(sum(ln(得分)) / 13)`。
 
@@ -22,7 +22,8 @@ B0–O5 的总 cycles 和逐题得分来自 OJ。O6、O7、O8、O6.2、O9 和 O1
 | O8 `sroa`（聚合对象标量拆分） | `f42a09e` | 52,019,783,466 | 89.38% | 0.218525 | 本地 REIMU，得分折算 |
 | O6.2 `advanced-inline`（增强函数内联） | `e6220a1` | 46,143,221,319 | 90.58% | 0.252083 | 本地 REIMU，得分折算 |
 | O9 `reg-emit`（直接使用物理寄存器发射汇编） | `ef9dc87` | 42,077,250,466 | 91.41% | 0.294106 | 本地 REIMU，得分折算 |
-| O10 `instcombine`（指令合并与代数化简） | 基于 `ef9dc87` 的工作区 | 42,065,630,263 | 91.41% | 0.294329 | 本地 REIMU，得分折算 |
+| O10 `instcombine`（指令合并与代数化简） | `a873707` | 42,065,630,263 | 91.41% | 0.294329 | 本地 REIMU，得分折算 |
+| O11 `sccp`（稀疏条件常量传播） | 基于 `a873707` 的工作区 | 42,065,630,263 | 91.41% | 0.294329 | 本地 REIMU，得分折算 |
 
 按用户确认，`0efeab5` 与已测全栈模式结果相同，B0 沿用现有数值；未重新运行该历史版本。
 
@@ -303,3 +304,15 @@ O10 在 Mem2Reg 之后用七条代数规则化简整数表达式。例如，`x *
 | scalar-optimization | 14,266 | 526,003,834 | 631,203,810 | 1,157,221,910 | 72,606,149 | 0.062742 |
 
 本轮使用 `--opt on --regalloc linear`。O10 逐输入日志为 `target/tests/run-nlidnsja/optimization-cycles.json`，O9 对照日志为 `target/tests/run-7dkrrott/optimization-cycles.json`。
+
+## 14. O11 `sccp`（稀疏条件常量传播）
+
+O11 在 InstCombine 之后根据分支条件判断哪些路径可能执行。合流时，PHI 只考虑能走到这里的入边。某个值的状态改变后，SCCP 会重新计算使用它的指令。等循环回边等信息都处理完，再统一替换常量、折叠分支，交给 O3 清理。
+
+本地实测 **13 个程序、39 组输入全部通过**，合计 **42,065,630,263 cycles**，折算得分 **0.294329**。与 O10 对比，13 个程序的优化 IR 和汇编均逐字节相同，39 组输入的 cycles 逐项相同。逐题数据见上方 O10 表格。
+
+**为什么没有提分？** 临时统计了 13 个程序中 142 个函数的 SCCP 分析结果。1,296 条 PHI 中有 89 条一度得到常量，1,275 处条件跳转中有 11 处一度能确定方向。随着更多入边参与分析，这些结论都变成了 `Varying`。最终能折叠的条件跳转为 0，能用常量替换的用途也为 0。
+
+以 [scalar-optimization](../tests/official/optimization/scalar-optimization/acc-scalar-optimization.rx#L21) 为例，`s.flag` 初始为 `true`，下一轮却取决于新算出的 `s.z` 的奇偶，所以不能把每一轮都改成走真分支。全套用例最终只找到两条结果恒为零的加法，分别位于 `update` 和内联后的 `_rx_main`。O10 已替换它们的全部用途，O3 原本就会删除这两条指令。
+
+本轮使用 `--opt on --regalloc linear`。O11 逐输入日志为 `target/tests/run-b1e7jvzb/optimization-cycles.json`，O10 对照日志为 `target/tests/run-nlidnsja/optimization-cycles.json`。

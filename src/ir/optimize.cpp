@@ -1,7 +1,7 @@
 #include "ir/optimize.h"
 #include "ir/ir.h"
 #include <algorithm>
-#include <exception>
+#include <queue>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -344,7 +344,7 @@ Fact evaluateScalar(const Instruction &inst, const Facts &values) {
 }
 
 using BlockGraph = std::vector<std::vector<int>>;
-struct InstructionPosition {
+struct InstPos {
   int block;
   int inst;
 };
@@ -525,24 +525,24 @@ void removeUnreachableBlocks(Function &function) {
 }
 bool removeUnusedInstructions(Function &function, const ScalarSlots &slots) {
   bool flag = false;
-  std::unordered_map<std::string, InstructionPosition> definitions;
+  std::unordered_map<std::string, InstPos> definitions;
   std::vector<std::vector<bool>> live(function.blocks.size());
-  std::vector<InstructionPosition> pending;
+  std::vector<InstPos> pending;
   for (int b = 0; b < (int)function.blocks.size(); b++) {
     for (int i = 0; i < (int)function.blocks[b].insts.size(); i++) {
       live[b].push_back(false);
       const auto &inst = function.blocks[b].insts[i];
       if (inst.result != "") {
-        definitions[inst.result] = InstructionPosition{b, i};
+        definitions[inst.result] = InstPos{b, i};
       }
       if (isDceRoot(inst, slots)) {
         live[b][i] = true;
-        pending.push_back(InstructionPosition{b, i});
+        pending.push_back(InstPos{b, i});
       }
     }
   }
   while (!pending.empty()) {
-    InstructionPosition pos = pending.back();
+    InstPos pos = pending.back();
     pending.pop_back();
     const Instruction &inst = function.blocks[pos.block].insts[pos.inst];
     for (int i = 0; i < (int)inst.operands.size(); i++) {
@@ -1470,8 +1470,8 @@ using PromotionSlotIds = std::unordered_map<std::string, int>;
 struct PromotionSlot {
   std::string name;
   std::string type;
-  std::vector<InstructionPosition> loads;
-  std::vector<InstructionPosition> stores;
+  std::vector<InstPos> loads;
+  std::vector<InstPos> stores;
 };
 struct PromotionCfg {
   BlockGraph successors;
@@ -1518,7 +1518,7 @@ std::vector<PromotionSlot> collectPromotionSlots(const Function &function) {
         continue;
       }
       auto &slot = ans[it->second];
-      InstructionPosition pos{b, i};
+      InstPos pos{b, i};
       if (inst.kind == Instruction::Kind::LOAD) {
         slot.loads.push_back(pos);
       } else {
@@ -1607,7 +1607,7 @@ bool canPromoteWithoutPhi(const PromotionSlot &slot, const PromotionCfg &cfg) {
   if (slot.stores.empty()) {
     return false;
   }
-  InstructionPosition first = slot.stores.front();
+  InstPos first = slot.stores.front();
   for (const auto &store : slot.stores) {
     if (store.block != first.block) {
       return false;
@@ -1874,6 +1874,161 @@ bool promoteScalarSlots(Function &function) {
   return true;
 }
 
+using SccpUsers = std::unordered_map<std::string, std::vector<InstPos>>;
+struct SccpState {
+  Facts values;
+  SccpUsers users;
+  std::unordered_map<std::string, int> labelToIndex;
+  std::vector<bool> executable;
+  std::vector<std::unordered_set<int>> executablePreds;
+  std::queue<InstPos> pending;
+};
+SccpState buildSccpState(const Function &function) {
+  SccpState state;
+  int blockCount = function.blocks.size();
+  state.executable.resize(blockCount, false);
+  state.executablePreds.resize(blockCount);
+  for (const auto &param : function.params) {
+    state.values["%" + param.name] = Fact{FactKind::Varying, IntConstant{}};
+  }
+  for (int b = 0; b < blockCount; b++) {
+    const auto &block = function.blocks[b];
+    state.labelToIndex[block.label] = b;
+    for (int i = 0; i < (int)block.insts.size(); i++) {
+      const auto &inst = block.insts[i];
+      if (inst.result != "") {
+        state.values[inst.result] = Fact{};
+      }
+      for (int j = 0; j < (int)inst.operands.size(); j++) {
+        int st = valueStart(inst, j);
+        if (st == -1) {
+          continue;
+        }
+        std::string token = inst.operands[j].substr(st);
+        if (token[0] == '%') {
+          state.users[token].push_back(InstPos{b, i});
+        }
+      }
+    }
+  }
+  return state;
+}
+void scheduleSccpBlock(const Function &function, int block, SccpState &state) {
+  bool flag = state.executable[block];
+  state.executable[block] = true;
+  for (int i = 0; i < (int)function.blocks[block].insts.size(); i++) {
+    const auto &inst = function.blocks[block].insts[i];
+    if (flag && inst.kind != Instruction::Kind::PHI) {
+      break;
+    }
+    state.pending.push(InstPos{block, i});
+  }
+}
+void markSccpEdge(const Function &function, int from, int to,
+                  SccpState &state) {
+  if (!state.executablePreds[to].insert(from).second) {
+    return;
+  }
+  scheduleSccpBlock(function, to, state);
+}
+void visitSccpBranch(const Function &function, int block, SccpState &state) {
+  const auto &inst = function.blocks[block].insts.back();
+  if (inst.operands.size() == 1) {
+    int to = state.labelToIndex.at(inst.operands[0]);
+    markSccpEdge(function, block, to, state);
+  } else {
+    Fact cond = readFact(inst.operands[0], 1, state.values);
+    if (cond.kind == FactKind::Pending) {
+      return;
+    } else if (cond.kind == FactKind::Constant) {
+      int idx = cond.constant.bits ? 1 : 2;
+      int to = state.labelToIndex.at(inst.operands[idx]);
+      markSccpEdge(function, block, to, state);
+    } else if (cond.kind == FactKind::Varying) {
+      int l = state.labelToIndex.at(inst.operands[1]);
+      int r = state.labelToIndex.at(inst.operands[2]);
+      markSccpEdge(function, block, l, state);
+      markSccpEdge(function, block, r, state);
+    }
+  }
+}
+Fact evaluateSccpPhi(const Instruction &inst, int block,
+                     const SccpState &state) {
+  int width = integerWidth(inst.type);
+  Fact ans{};
+  const auto &preds = state.executablePreds[block];
+  for (int i = 0; i < (int)inst.operands.size(); i += 2) {
+    int from = state.labelToIndex.at(inst.operands[i + 1]);
+    if (preds.find(from) == preds.end()) {
+      continue;
+    }
+    Fact input = readFact(inst.operands[i], width, state.values);
+    ans = mergeFacts(ans, input);
+  }
+  return ans;
+}
+void updateSccpValue(const std::string &name, Fact candidate,
+                     SccpState &state) {
+  Fact &old = state.values.at(name);
+  Fact next = mergeFacts(old, candidate);
+  if (sameFact(old, next)) {
+    return;
+  }
+  old = next;
+  auto it = state.users.find(name);
+  if (it == state.users.end()) {
+    return;
+  }
+  for (const auto &pos : it->second) {
+    if (state.executable[pos.block]) {
+      state.pending.push(pos);
+    }
+  }
+}
+void solveSccp(const Function &function, SccpState &state) {
+  scheduleSccpBlock(function, 0, state);
+  while (!state.pending.empty()) {
+    InstPos pos = state.pending.front();
+    state.pending.pop();
+    const auto &inst = function.blocks[pos.block].insts[pos.inst];
+    if (inst.kind == Instruction::Kind::BR) {
+      visitSccpBranch(function, pos.block, state);
+      continue;
+    } else if (inst.result == "") {
+      continue;
+    }
+    Fact cur;
+    if (inst.kind == Instruction::Kind::PHI) {
+      cur = evaluateSccpPhi(inst, pos.block, state);
+    } else {
+      cur = evaluateScalar(inst, state.values);
+    }
+    updateSccpValue(inst.result, cur, state);
+  }
+}
+bool runSccp(Function &function) {
+  SccpState state = buildSccpState(function);
+  solveSccp(function, state);
+  bool flag = false;
+  for (int b = 0; b < (int)function.blocks.size(); b++) {
+    if (!state.executable[b]) {
+      continue;
+    }
+    for (auto &inst : function.blocks[b].insts) {
+      if (inst.result != "" &&
+          state.values.at(inst.result).kind == FactKind::Constant) {
+        flag = true;
+      }
+      replaceKnownUses(inst, state.values);
+    }
+    auto &last = function.blocks[b].insts.back();
+    int sz = last.operands.size();
+    foldBranch(last);
+    flag |= (sz != last.operands.size());
+  }
+  return flag;
+}
+
 } // namespace
 
 void optimizeModule(Module &module) {
@@ -1902,7 +2057,8 @@ void optimizeModule(Module &module) {
     bool split = splitAggregateSlots(function, module.getTypes());
     bool promoted = promoteScalarSlots(function);
     bool combined = combineInstructions(function);
-    if (split || promoted || combined) {
+    bool propagated = runSccp(function);
+    if (split || promoted || combined || propagated) {
       eliminateDeadCode(function);
     }
   }
