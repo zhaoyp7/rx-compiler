@@ -1,9 +1,9 @@
 # Rx 编译器性能优化结果记录
 
-`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div`、`tail-recursion-elim` 和 `inline` 为 2026-12-22，`mem2reg` 为 2026-12-23，`sroa`、`advanced-inline`、`reg-emit`、`instcombine` 和 `sccp` 为 2026-12-26，`remat`、`caller-saved` 和 `advanced-linear-scan` 为 2026-12-27。十六轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
+`pre-regalloc` 和 `linear-scan` 的本地测量日期为 2026-12-18，`const-prop` 和 `dead-code-elim` 为 2026-12-21，`const-div`、`tail-recursion-elim` 和 `inline` 为 2026-12-22，`mem2reg` 为 2026-12-23，`sroa`、`advanced-inline`、`reg-emit`、`instcombine` 和 `sccp` 为 2026-12-26，`remat`、`caller-saved`、`advanced-linear-scan` 和 `pointer-promotion` 为 2026-12-27。十七轮都覆盖官方 Optimize 的 **13 个程序、39 组运行输入**，输出与预期一致。
 
 每个测试点的得分为 **标准 Rust 参考程序的官方 baseline cycles ÷ 该测试点总 cycles**，保留六位小数。
-B0–O5 的总 cycles 和逐题得分来自 OJ。O6、O7、O8、O6.2、O9、O10、O11、O12、O13 和 O14 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
+B0–O5 的总 cycles 和逐题得分来自 OJ。O6、O7、O8、O6.2、O9、O10、O11、O12、O13、O14 和 O15 的总 cycles 为本地 REIMU 实测，得分按同一组官方 baseline 折算。每组输入的 cycles 都来自本地测量。
 
 总得分与 13 个测试点得分的几何平均数一致：`exp(sum(ln(得分)) / 13)`。
 
@@ -26,7 +26,8 @@ B0–O5 的总 cycles 和逐题得分来自 OJ。O6、O7、O8、O6.2、O9、O10�
 | O11 `sccp`（稀疏条件常量传播） | `61d8d57` | 42,065,630,263 | 91.41% | 0.294329 | 本地 REIMU，得分折算 |
 | O12 `remat`（重新物化） | `eb30e51` | 38,461,499,610 | 92.14% | 0.312982 | 本地 REIMU，得分折算 |
 | O13 `caller-saved`（扩展寄存器分配池） | `0aaeb6c` | 26,083,320,244 | 94.67% | 0.520424 | 本地 REIMU，得分折算 |
-| O14 `advanced-linear-scan`（改进线性扫描） | 基于 `3c09494` 的工作区 | 23,284,181,914 | 95.24% | 0.604316 | 本地 REIMU，得分折算 |
+| O14 `advanced-linear-scan`（改进线性扫描） | `e39d261` | 23,284,181,914 | 95.24% | 0.604316 | 本地 REIMU，得分折算 |
+| O15 `pointer-promotion`（指针类型的 SROA 与 Mem2Reg） | 基于 `e39d261` 的工作区 | 17,125,633,312 | 96.50% | 0.797269 | 本地 REIMU，得分折算 |
 
 按用户确认，`0efeab5` 与已测全栈模式结果相同，B0 沿用现有数值；未重新运行该历史版本。
 
@@ -424,3 +425,47 @@ O14 沿用 O13 的 24 个寄存器。分配器把一个值真正需要占用寄�
 | scalar-optimization | 3,793 | 79,002,301 | 94,802,277 | 173,808,371 | 72,606,149 | 0.417737 |
 
 本轮使用 `--opt on --regalloc linear`。O13 和 O14 的 13 份优化 IR 逐字节相同。分步比较沿用 O13、O14.1、O14.2 的本地记录，本轮重跑了完整 O14 和统一权重的对照版。各版日志均为 `target/tests/run-<编号>/optimization-cycles.json`，按上述顺序编号为 `7bjxmc7u`、`dd8iwwdh`、`okpcgzrm`、`eawp62np`、`ksddh696`。
+
+## 18. O15 `pointer-promotion`（指针类型的 SROA 与 Mem2Reg）
+
+O15 让 SROA 拆分带指针字段的局部结构体。以 `Vec` 为例，Mem2Reg 现在能把数据指针和长度、容量一起提升为 SSA 值。扩容或交换两个 Vec 时，`phi ptr` 负责选出当前缓冲区的地址，后端沿用已有的并行复制。循环里访问元素时，就可以直接用寄存器里的地址计算下标对应的位置。
+
+官方 Optimize 本地 **13 个程序、39 组输入全部通过**。相比 O14，21 组变快、18 组持平，没有退化。总计 **17,125,633,312 cycles**，减少 **6,158,548,602 cycles（26.45%）**。折算得分从 **0.604316** 升至 **0.797269**，增加 **0.192953**，相对提高 **31.93%**。
+
+**收益主要来自减少访存。** 39 组输入的访存执行次数从 302,895,346 降至 208,074,758，减少 **94,820,588 次（31.30%）**。按 [REIMU 默认权重](../vendor/REIMU/include/config/counter.h#L29)，每次访存计 64 cycles，合计节省 6,068,517,632 cycles，占本轮净节省量的 **98.54%**。
+
+下表按节省的 cycles 排列，列出有变化的 7 个程序。前 6 个程序合计贡献了 **99.88%** 的节省量。
+
+| 主题 | O14 访存次数 | O15 访存次数 | 节省 cycles | cycles 降幅 |
+| --- | ---: | ---: | ---: | ---: |
+| jacobi-stencil | 51,863,364 | 25,864,934 | 1,689,953,060 | 42.13% |
+| graph-bfs | 35,209,441 | 17,530,887 | 1,148,848,281 | 43.08% |
+| knapsack | 28,037,220 | 13,981,885 | 913,560,335 | 44.30% |
+| floyd-warshall | 26,975,143 | 13,420,897 | 880,959,082 | 43.61% |
+| matrix-multiply | 25,613,708 | 12,848,857 | 829,842,460 | 43.17% |
+| prime-sieve | 16,816,500 | 6,158,049 | 688,299,240 | 53.55% |
+| recursive-heap-tree | 55,924,080 | 55,813,359 | 7,086,144 | 0.18% |
+
+- **节省 cycles 最多的是 [Jacobi](../tests/official/optimization/jacobi-stencil/acc-jacobi-stencil.rx#L42)。** 每个内部点要读 `a` 的五个元素、写 `b` 的一个元素。O14 还要读五次 `a.data` 和一次 `b.data`。O15 直接使用寄存器里的两个地址，汇编从 11 条 `lw` 和 1 条 `sw` 减到 5 条 `lw` 和 1 条 `sw`。[矩阵乘法](../tests/official/optimization/matrix-multiply/acc-matrix-multiply.rx#L39)的内层循环也从每轮 4 条 `lw` 减到 2 条，只剩下两个矩阵元素的读取。
+- **降幅最大的是[素数筛](../tests/official/optimization/prime-sieve/acc-prime-sieve.rx#L17)。** 标记合数时，O14 每轮先用 `lw` 读出数据指针，再用 `sb` 写入标记。O15 省去了前一次读取，最后统计素数时也能直接用同一数据指针。全题 cycles 下降 **53.55%**，折算得分达到 **1.230472**。
+- **[归并排序](../tests/official/optimization/merge-sort/acc-merge-sort.rx#L57)也用 Vec，为什么没有变化？** 主函数把两个 Vec 的地址传给递归函数 `merge`。这两个局部对象要保留完整布局，递归函数通过引用访问它们。O15 无法在这里把头部拆成独立的局部槽，三组输入的访存次数和 cycles 都与 O14 相同。
+
+### O15 最终版逐题结果
+
+| 主题 | small cycles（本地） | large cycles（本地） | large-variant cycles（本地） | 总 cycles（本地） | 官方 baseline cycles | 折算得分 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| floyd-warshall | 107,484 | 365,595,282 | 773,568,909 | 1,139,271,675 | 1,069,539,147 | 0.938792 |
+| graph-bfs | 198,857 | 506,009,516 | 1,011,775,869 | 1,517,984,242 | 1,354,773,898 | 0.892482 |
+| integer-mixing | 3,768 | 96,564,147 | 115,877,541 | 212,445,456 | 115,505,377 | 0.543694 |
+| jacobi-stencil | 97,465 | 735,755,421 | 1,585,551,515 | 2,321,404,401 | 2,058,954,965 | 0.886944 |
+| knapsack | 328,764 | 454,256,984 | 694,006,142 | 1,148,591,890 | 1,080,726,686 | 0.940914 |
+| large-control-flow | 65,096 | 32,405,637 | 40,506,750 | 72,977,483 | 43,802,992 | 0.600226 |
+| live-state-calls | 204,481 | 445,920,823 | 669,624,911 | 1,115,750,215 | 828,040,792 | 0.742138 |
+| loop-state-merges | 18,251 | 214,571,219 | 257,415,036 | 472,004,506 | 290,162,201 | 0.614745 |
+| matrix-multiply | 50,633 | 371,934,904 | 720,575,085 | 1,092,560,622 | 1,087,539,993 | 0.995405 |
+| merge-sort | 213,051 | 1,076,160,729 | 2,268,449,545 | 3,344,823,325 | 3,935,541,751 | 1.176607 |
+| prime-sieve | 34,550 | 197,431,944 | 399,483,468 | 596,949,962 | 734,530,185 | 1.230472 |
+| recursive-heap-tree | 450,349 | 1,305,485,704 | 2,611,125,111 | 3,917,061,164 | 3,286,632,162 | 0.839056 |
+| scalar-optimization | 3,793 | 79,002,301 | 94,802,277 | 173,808,371 | 72,606,149 | 0.417737 |
+
+本轮使用 `--opt on --regalloc linear`。O15 逐输入日志为 `target/tests/run-nziy9ry5/optimization-cycles.json`，O14 对照日志为 `target/tests/run-eawp62np/optimization-cycles.json`。本轮与上次 O15 检查的 13 份汇编逐字节相同，39 组输入的 cycles 逐项一致。

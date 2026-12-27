@@ -271,7 +271,7 @@ bool MirLowerer::lowerFunction(const ir::Function &source, MFunction &out) {
           return false;
         }
         if (inst.kind == ir::Instruction::Kind::PHI &&
-            arena.get(parsed.type).kind != CgTypeKind::Integer) {
+            classifyABIType(parsed.type, arena) != ABITypeKind::Scalar) {
           return false;
         }
         resultType = parsed.type;

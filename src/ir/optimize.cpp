@@ -233,7 +233,7 @@ ScalarSlots collectScalarSlots(const Function &function) {
         continue;
       }
       int width = integerWidth(inst.type);
-      if (width) {
+      if (width || inst.type == "ptr") {
         ans.insert(inst.result);
       }
     }
@@ -1171,7 +1171,7 @@ std::vector<std::string> getSroaFields(const std::string &type,
     for (const auto &item : types) {
       if (item.name == type) {
         for (const auto &field : item.fields) {
-          if (integerWidth(field) == 0) {
+          if (integerWidth(field) == 0 && field != "ptr") {
             return std::vector<std::string>();
           }
         }
@@ -1851,7 +1851,13 @@ bool promoteScalarSlots(Function &function) {
       placeSlotPhis(i, slot, cfg, phis);
     }
     slotIds[slot.name] = i;
-    values[i].push_back(slot.type == "i1" ? "false" : "0");
+    if (slot.type == "i1") {
+      values[i].push_back("false");
+    } else if (slot.type == "ptr") {
+      values[i].push_back("null");
+    } else {
+      values[i].push_back("0");
+    }
   }
   InlineValues replacements;
   renamePromotedSlots(0, function, cfg, slotIds, phis, values, replacements);
@@ -1955,6 +1961,9 @@ void visitSccpBranch(const Function &function, int block, SccpState &state) {
 Fact evaluateSccpPhi(const Instruction &inst, int block,
                      const SccpState &state) {
   int width = integerWidth(inst.type);
+  if (width == 0) {
+    return Fact{FactKind::Varying};
+  }
   Fact ans{};
   const auto &preds = state.executablePreds[block];
   for (int i = 0; i < (int)inst.operands.size(); i += 2) {
