@@ -13,10 +13,16 @@ struct BlockLiveness {
   LiveSet liveIn;
   LiveSet liveOut;
 };
+struct LiveSegment {
+  int start = 0;
+  int end = 0;
+};
 struct LiveInterval {
   VReg value = InvalidVReg;
   int start = -1;
   int end = -1;
+  std::vector<LiveSegment> segments;
+  std::uint64_t spillCost = 0;
 };
 struct RematInfo {
   MOpcode opcode = MOpcode::Invalid;
