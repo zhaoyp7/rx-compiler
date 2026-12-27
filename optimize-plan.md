@@ -4,7 +4,9 @@
 
 课程要求实现寄存器分配、常量传播、死代码消除、内联、尾递归优化、除法与模数优化。Optimize 正确性占总评 35%，排名占 15%，还需通过 Code Review。[课程要求](docs/requirement.md)
 
-当前已完成 O11 稀疏条件常量传播（`61d8d57`）。官方 Optimize 的 13 个程序、39 组输入在本地全部通过，合计 **42,065,630,263 cycles**，折算得分 **0.294329**。O12 以这次提交为基线，后续每一步与上一版本比较，OJ 成绩另用正式提交结果。[性能记录](docs/performance.md#L308)
+当前已完成 O13 扩展寄存器分配池（`0aaeb6c`）。官方 Optimize 的 13 个程序、39 组输入在本地全部通过，合计 **26,083,320,244 cycles**，折算得分 **0.520424**。O14 以这次提交为基线，后续每一步与上一版本比较。OJ 成绩另用正式提交结果。[性能记录](docs/performance.md#L350)
+
+## 已完成阶段
 
 | 开发顺序 | 目标 | 落点 | 初版验收证据 |
 | --- | --- | --- | --- |
@@ -21,20 +23,25 @@
 | O11 | 稀疏条件常量传播（SCCP） | LLVM 子集 IR | PHI 只合并可执行入边的值，恒定分支折叠后清理不可达代码 |
 | O12 | 重新物化（Rematerialization） | MIR、栈帧布局与汇编发射 | 溢出的固定栈地址和立即数在使用处重新生成，省去对应的栈读写 |
 | O13 | 扩展寄存器分配池（Caller-Saved Register Allocation） | MIR 寄存器分配与调用约定 | 不跨调用的值可使用调用者保存寄存器，跨调用值和参数传递正确 |
-| O14 | 改进线性扫描（Advanced Linear Scan） | MIR 活跃区间与溢出选择 | 利用活跃区间空洞复用寄存器，优先保留循环内频繁使用的值 |
-| O15 | 寄存器合并（Register Coalescing） | MIR 复制与寄存器分配 | 无冲突的复制源和目标共用寄存器，PHI 交换与轮换仍正确 |
-| O16 | 控制流图简化（SimplifyCFG） | LLVM 子集 IR | 缩短跳转链，合并可直连的块，PHI 的值和前驱保持对应 |
 
-O2 和 O3 提供后续变换所需的清理能力。O4 直接利用 O2 暴露的常量除数，改动范围集中，先于需要改写控制流的 O5、O6。O5 先在原函数内改写入口和参数更新，O6 再处理跨函数的重命名和克隆。
+## 后续计划
 
-**后续开发顺序**为 O12 → O13 → O14 → O15 → O16。先减少溢出后不必要的栈读写，再扩大可用寄存器池，改进线性扫描和 PHI 复制，最后回到 IR 简化控制流。
+| 阶段 | 英文名称 | 中文名称 | 工作量 | 收益潜力 |
+| --- | --- | --- | --- | --- |
+| O14 | Advanced Linear Scan | 改进线性扫描 | 较大 | 高 |
+| O15 | EarlyCSE | 公共子表达式与冗余加载消除 | 中等 | 高 |
+| O16 | LICM | 循环不变量外提 | 较大 | 高 |
+| O17 | Instruction Selection | 指令选择优化 | 中等 | 中高 |
+| O18 | SimplifyCFG | 控制流图简化 | 中等 | 中等 |
 
-**编译时的执行顺序**按数据依赖安排。O16 在 O11 之后、MIR 降级之前执行。O12～O15 扩展已有后端，分配器和发射器共用同一份分配结果。
+按表中顺序开发。O14 先减少寄存器溢出造成的栈读写。O15 在已有结果仍然有效时复用它，O16 再把每次迭代都重复做的工作移到循环外。O17 改进 RV32IM 指令选择，O18 清理多余的块和跳转。工作量与收益潜力用于安排开发顺序，实际收益以逐阶段测量为准。
+
+## 编译时的执行顺序
 
 1. **生成 SSA。** O2 常量传播 → O5 尾递归优化 → O6 内联（含 O6.2）→ O8 SROA → O7 Mem2Reg。沿用各步已有的 O3 清理。
-2. **优化 SSA。** O10 InstCombine → O11 SCCP → O16 SimplifyCFG。各步改写后按需调用 O3 清理死代码。`--stage ir --opt on` 输出到这里的 LLVM IR，供 Clang 独立验证。[优化入口](src/ir/optimize.cpp#L2030)
-3. **分配寄存器。** 降到 MIR 时完成 O4 常量除模和 PHI 并行复制。O1 线性扫描结合 O13 的调用约束、O14 的活跃区间和溢出代价、O15 的复制偏好分配寄存器。[指令选择](src/codegen/lower.cpp) · [线性扫描](src/codegen/regalloc.cpp#L125)
-4. **生成汇编。** 对溢出的值应用 O12，区分需要栈槽和能重新生成的值。完成栈帧布局后，O9 直接使用已分配的寄存器，按需重建地址或常量。[栈帧布局与汇编发射](src/codegen/backend.cpp)
+2. **优化 SSA。** O10 InstCombine → O11 SCCP → O15 EarlyCSE → O16 LICM → O18 SimplifyCFG。各步改写后按需调用 O3 清理死代码。`--stage ir --opt on` 输出这一阶段的 LLVM IR。[优化入口](src/ir/optimize.cpp#L2034)
+3. **降到 MIR。** 保留 O4 常量除模优化和 O7 的 PHI 并行复制。O17 在降级时选择立即数形式、融合比较和条件跳转，让寄存器分配器看到最终需要的操作数。[指令选择](src/codegen/lower.cpp#L386)
+4. **分配寄存器并生成汇编。** O14 改进 O1 的线性扫描，沿用 O13 的调用约束。对溢出的值应用 O12，区分需要栈槽和能重新生成的值。完成栈帧布局后，O9 直接使用已分配的寄存器，按需重建地址或常量。[线性扫描](src/codegen/regalloc.cpp#L228) · [汇编发射](src/codegen/backend.cpp)
 
 ## O2 常量传播与分支折叠
 
@@ -58,7 +65,7 @@ O2 和 O3 提供后续变换所需的清理能力。O4 直接利用 O2 暴露的
 - 用两条分支都写 `6` 和分别写 `6/7` 测合流。用循环计数器测回边，用 `set(&mut x)` 测调用后读取更新值。算术至少检查 32 位回绕、有符号与无符号右移、移位量 32、bool 的 `i1/i8` 转换。
 - 官方 `scalar-optimization` 有 `4 * 7 == 28`，适合验证折叠。`loop-state-merges` 用于检查循环携带值。[标量用例](tests/official/optimization/scalar-optimization/acc-scalar-optimization.rx) · [循环用例](tests/official/optimization/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx)
 
-## O3–O16 的实现边界
+## O3–O18 的实现边界
 
 ### O3 死代码消除
 
@@ -142,45 +149,61 @@ O8 在官方用例中找到的 4 个候选槽都属于 `scalar-optimization`。�
 
 ### O14 改进线性扫描（Advanced Linear Scan）
 
-1. **活跃区间空洞。** 复用块级活跃性，从各块出口向前扫描指令，为每个虚拟寄存器构建多段活跃区间。区分一条指令读输入和写结果的位置，允许已读完的输入把寄存器让给结果。
-2. 扫描时区分当前活跃、暂时处在空洞中和已经结束的区间。借用空洞中的寄存器前，检查双方后续活跃段是否相交，并保留 O13 的调用约束。一个虚拟寄存器的所有活跃段仍使用同一分配位置。
-3. **溢出代价。** 根据循环深度和读写次数估算落栈代价，并考虑 O12 可以低成本重建的值。寄存器不足时优先保留循环中反复使用的值。先验证区间空洞，再单独测量溢出策略的影响。
-4. 用分支互斥、空洞结束后再次活跃、多个循环回边和跨调用值做自测。对照 O13 的热循环栈读写和 cycles。根据实测再决定是否需要让同一值在不同位置切换寄存器与栈槽（Live Range Splitting）。[区间构建](src/codegen/regalloc.cpp#L77) · [溢出选择](src/codegen/regalloc.cpp#L168) · [循环合流](tests/official/optimization/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx) · [标量优化](tests/official/optimization/scalar-optimization/acc-scalar-optimization.rx)
+1. **活跃区间空洞。** 复用块级活跃性，从各块出口向前扫描，为每个虚拟寄存器构建多段活跃区间。扫描时区分当前活跃、暂时处在空洞中和已经结束的区间。复用寄存器前检查后续活跃段是否相交，保留 O13 的调用约束。
+2. **区分读取和写入。** 为同一条 MIR 指令的输入和结果分配不同位置。输入在这里最后一次使用，且指令允许源和目标重叠时，结果可以接用它的寄存器。用双输入运算、PHI 轮换和调用返回值检查旧值是否被提前覆盖。
+3. **溢出代价。** 根据循环深度和读写次数估算落栈代价，降低 O12 可重建值的保留优先级。寄存器不足时，比较当前值与可换出值的代价，优先保留循环内反复使用的值。
+4. **分步验收。** 分别测量前三步对热循环栈读写和 cycles 的影响。先让同一虚拟寄存器的所有活跃段共用一个分配位置，再根据剩余溢出决定是否做活跃区间分裂（Live Range Splitting）。重点检查循环轮换和矩阵乘法内层对 `n` 的重复读栈。[区间构建](src/codegen/regalloc.cpp#L180) · [溢出选择](src/codegen/regalloc.cpp#L107) · [循环合流](tests/official/optimization/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx) · [矩阵乘法](tests/official/optimization/matrix-multiply/acc-matrix-multiply.rx#L39)
 
-### O15 寄存器合并（Register Coalescing）
+### O15 公共子表达式与冗余加载消除（EarlyCSE）
 
-1. 从 MIR 的 `Copy` 收集源和目标之间的复制关系，覆盖 PHI 降级产生的边上复制。优先处理循环回边上反复执行的复制。
-2. 分配时优先尝试复制另一端已使用的物理寄存器。用 O14 的活跃段和 O13 的调用约束检查是否允许共用。若复制后仍需同时保留两个不同的值，继续分开分配。
-3. 两端分到同一物理寄存器时，沿用 O9 的逻辑省略 `mv`。保留必要的临界边拆分、并行复制顺序和解开复制环的临时值。两个溢出值可能拥有不同栈槽，不能因为寄存器编号同为 `Invalid` 就删掉复制。
-4. 对照 O14 的循环计数器、双值交换、三值轮换和多个回边。检查 `mv` 数量、溢出读写和 cycles，确认减少复制后没有破坏旧值。[PHI 并行复制](src/codegen/lower.cpp#L23) · [复制发射](src/codegen/backend.cpp#L322) · [交换与轮换](tests/official/codegen/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx)
+1. **复用纯计算。** 在 O11 清理后复用 O7 的支配树。按指令种类、类型、运算符或谓词、操作数建立表达式表，先处理整数运算、比较、转换和 GEP。离开支配树子树时撤销该子树新增的记录，防止两条互斥分支相互引用。
+2. **消除重复读取。** 先在同一基本块内跟踪地址和读取类型。地址相同、类型一致且中间没有可能改写该内存的操作时，复用上次 LOAD 的结果。遇到可能重叠的 STORE 或可能写内存的调用，清除受影响的记录。跨块复用还要证明所有到达路径都没有改写，包括循环回边。
+3. **转发刚写入的值。** 对同一地址、同一类型的标量 STORE 和后续 LOAD，满足上述条件时直接使用写入值。更新普通指令和 PHI 的值操作数，显式移除已替换的冗余 LOAD，再让 O3 清理无用计算。O3 会保留部分 LOAD，单独替换用途可能仍会发射访存指令。
+4. **验收。** 检查 `jacobi-stencil` 内部点计算中五次读取 `a.data` 能否合为一次，保留五个不同下标的元素读取。用别名写入、分支一侧修改、调用修改和循环回边验证失效处理。[支配树](src/ir/optimize.cpp#L1551) · [用途替换](src/ir/optimize.cpp#L1751) · [O3 根指令](src/ir/optimize.cpp#L471) · [Jacobi](tests/official/optimization/jacobi-stencil/acc-jacobi-stencil.rx#L42)
 
-### O16 控制流图简化（SimplifyCFG）
+### O16 循环不变量外提（LICM）
 
-1. 从 O11 清理后的可达块建立前驱和后继关系。先将两个目标相同的条件跳转改成无条件跳转，按实际边数同步裁剪 PHI。若 PHI 只剩一条入边且输入值不同于自身结果，用这个值替换 PHI 的所有用途。
+1. **识别自然循环。** 找到目标块支配源块的回边。从回边源块沿前驱反向收集循环体，到循环头停止。合并同一循环头的多条回边，嵌套循环从内向外处理。
+2. **准备循环前置块（Preheader）。** 若唯一外部前驱只跳向循环头，直接复用。否则新建前置块，重定向循环外的入边。原来从外部传入的不同 PHI 值先在前置块合流，循环头保留回边传值。改写后更新 CFG 和支配信息。
+3. **按依赖顺序外提。** 操作数都在循环外可用且提前执行安全时，把整数运算和地址计算移到前置块的跳转前。再处理 LOAD，证明整个循环没有可能改写该位置的操作，并确认提前读取安全。循环可能执行零次或原指令只在部分路径上执行时，不能引入原本不会发生的非法访问或除零。
+4. **验收。** 检查矩阵乘法的 `i * n` 能否移出 `k` 循环，分别统计数据指针和矩阵元素的读取次数。覆盖零次循环、条件读取、指针被更新、多入口边及多回边。对照 O15 的溢出读写，检查延长活跃区间的代价。[矩阵乘法](tests/official/optimization/matrix-multiply/acc-matrix-multiply.rx#L39) · [交换两个 Vec](tests/official/optimization/jacobi-stencil/acc-jacobi-stencil.rx#L48)
+
+### O17 指令选择优化（Instruction Selection）
+
+1. **选择立即数指令。** 在 `lowerBinary` 把常量放进虚拟寄存器之前，识别能用 `addi/andi/ori/xori` 的有符号 12 位立即数，以及能用 `slli/srli/srai` 的 0～31 位移量。保留 O4 的常量除模处理。超出编码范围时沿用原有路径。
+2. **融合比较和分支。** 先处理同块中仅供条件跳转使用的整数比较，直接选择 `beq/bne/blt/bge/bltu/bgeu`。交换操作数或反转条件时核对真假目标。比较结果还有其他用途时保留布尔值。
+3. **接入 MIR 和发射器。** 让活跃性分析能看到融合分支的两个输入，让 CFG 能正确取得两个目标。保留 PHI 边上的复制和远跳转处理。立即数不占用虚拟寄存器，溢出输入仍由发射器读取。
+4. **验收。** 覆盖 `-2048`、`2047` 及其相邻越界值，移位 0 和 31，有符号与无符号比较，以及被多个位置使用的比较结果。对照 O16 的 `li`、比较指令和实际 cycles。[二元运算](src/codegen/lower.cpp#L538) · [比较](src/codegen/lower.cpp#L563) · [分支发射](src/codegen/backend.cpp#L263) · [整数混合](tests/official/optimization/integer-mixing/acc-integer-mixing.rx)
+
+### O18 控制流图简化（SimplifyCFG）
+
+1. 从 O16 外提后的 IR 建立前驱和后继关系。若条件跳转的两个目标相同且对应 PHI 传值一致，改为无条件跳转并同步裁剪 PHI。若 PHI 只剩一条入边且输入值不同于自身结果，用这个值替换 PHI 的所有用途。
 2. 合并直连块。若 `A` 无条件跳到 `B`，且 `B` 只有来自 `A` 的一条入边，先消解 `B` 的单入边 PHI，再用 `B` 的指令替换 `A` 末尾的跳转。把后继 PHI 中来自 `B` 的标签改为 `A`。保留函数入口，跳过自环。
 3. 绕过只含一条无条件跳转且目标不是自身的非入口块。将目标 PHI 中来自空块的值分配给改道的前驱。若同一前驱已有直达目标的边且两路传值不同，保留空块，以免丢失路径信息。
-4. 每轮改写后更新 CFG，直到没有可简化的块，再做 O3 清理。用连续空跳转、菱形分支不同传值和循环回边交换做自测。对照 O15 的块数、跳转数和实际输出，用 LLVM 验证 PHI 的前驱及类型。[CFG 构建](src/ir/optimize.cpp#L351) · [复杂控制流](tests/official/optimization/large-control-flow/acc-large-control-flow.rx) · [循环合流](tests/official/optimization/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx)
+4. 每轮改写后更新 CFG，直到没有可简化的块，再做 O3 清理。用连续空跳转、菱形分支不同传值和循环回边交换做自测。对照 O17 的块数、跳转数和实际输出，用 LLVM 验证 PHI 的前驱及类型。[CFG 构建](src/ir/optimize.cpp#L351) · [复杂控制流](tests/official/optimization/large-control-flow/acc-large-control-flow.rx) · [循环合流](tests/official/optimization/loop-state-merges/acc-rotations-swaps-and-multiple-loop-edges.rx)
 
 ## 验证与收尾
 
-每轮修改前保存上一版编译器，修改后先用一个能触发变换的 Rx 用例检查生成物和输出，再跑目标主题。下面以 O12 为例，两轮固定 REIMU、运行时、输入、内存、栈限制和编译选项。
+每轮修改前保存上一版编译器，修改后先用一个能触发变换的 Rx 用例检查生成物和输出，再跑目标主题。下面以 O14 为例，两轮固定 REIMU、运行时、输入、内存、栈限制和编译选项。
 
 ```bash
-# 开始修改 O12 前，在 O11 的代码上执行
+# 开始修改 O14 前，在 O13 的代码上执行
 cmake --build build -j8
 opt_dir="$(mktemp -d /tmp/rx-opt.XXXXXX)"
-cp build/rxc "$opt_dir/rxc-o11"
+cp build/rxc "$opt_dir/rxc-o13"
 
-# 完成 O12 后，在同一个终端执行
+# 完成 O14 后，在同一个终端执行
+cmake --build build -j8
 run_cmd='target/reimu/linux/x86_64/release/reimu --memory=256M --stack=1M -f {output},{runtime} -o {stdout} -p {profile} 1>&2'
-focus=official:optimization:matrix-multiply,official:optimization:jacobi-stencil,official:optimization:graph-bfs
-for compiler in "$opt_dir/rxc-o11" ./build/rxc; do
+focus=official:optimization:matrix-multiply,official:optimization:loop-state-merges,official:optimization:graph-bfs
+for compiler in "$opt_dir/rxc-o13" ./build/rxc; do
   make test FILTER="$focus" STAGE=optimization \
     COMPILE_TIMEOUT=30 RUN_TIMEOUT=120 RUN="$run_cmd" \
     CODEGEN="$compiler --stage codegen {source} --regalloc linear --opt on -o {output}"
 done
 ```
 
-- `--opt on/off` 控制 IR 优化。O12～O15 固定 `--opt on --regalloc linear` 比较相邻版本，核对两版优化 IR 是否一致，另用 `--regalloc stack` 检查全栈路径。O16 额外对照优化 IR 的块、跳转和 PHI。记录逐输入及总 cycles、热点退化、汇编体积和编译时间。日志位于 `target/tests/run-*/optimization-cycles.json`。[CodeGen 入口](src/main.cpp#L127)
+- 固定 `--opt on --regalloc linear` 比较相邻版本。O14 和 O17 核对两版优化 IR 是否一致，另用 `--regalloc stack` 检查全栈路径。O15、O16 和 O18 分别检查重复读取、循环外提位置和 CFG 变化，使用 `opt-22 -passes=verify -disable-output` 验证优化后的 IR。
+- 记录逐输入及总 cycles、访存次数、出现退化的用例、汇编体积和编译时间。日志位于 `target/tests/run-*/optimization-cycles.json` 及对应的 `run-*.profile`。[CodeGen 入口](src/main.cpp#L127)
 - 收尾跑完整 `STAGE=codegen`、优化后的 `STAGE=ir` 和官方 `STAGE=optimization`。优化 IR 用 `IR='./build/rxc --stage ir {source} --opt on -o {output}'`。若改变语义接口，再补语义回归。用默认 CLI 验证评测的 CODEGEN 命令。[测试配置](config.mk) · [测试 runner](scripts/test.py)
-- Code Review 为每项准备触发条件、变换前后、一个关键反例和实测结果。O12 核对重建值及栈槽，O13 核对调用约束，O14 核对区间冲突与溢出选择，O15 核对复制环，O16 核对跳转及 PHI 前驱。阶段结束后把正式结果追加到 `docs/performance.md`，把实现理由记录在设计文档。
+- Code Review 为每项准备触发条件、变换前后、一个关键反例和实测结果。O14 核对区间冲突与溢出选择，O15 核对别名写入和读取失效，O16 核对提前执行的安全性，O17 核对立即数范围和分支方向，O18 核对 PHI 前驱和传值。阶段结束后把正式结果追加到 `docs/performance.md`，把实现理由记录在设计文档。
