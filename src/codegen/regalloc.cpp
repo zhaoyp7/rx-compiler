@@ -5,6 +5,11 @@
 
 namespace rx::codegen {
 namespace {
+using RegMask = std::uint32_t;
+static constexpr PhysReg savedPool[] = {
+    PhysReg::S0, PhysReg::S1, PhysReg::S2,  PhysReg::S3,
+    PhysReg::S4, PhysReg::S5, PhysReg::S6,  PhysReg::S7,
+    PhysReg::S8, PhysReg::S9, PhysReg::S10, PhysReg::S11};
 std::vector<int> getSuccessors(const MBasicBlock &block) {
   const MInstruction &last = block.instructions.back();
   std::vector<int> ans;
@@ -42,6 +47,78 @@ void touchInterval(LiveInterval &interval, int position) {
 }
 bool cmp(LiveInterval a, LiveInterval b) {
   return (a.start == b.start ? a.value < b.value : a.start < b.start);
+}
+RegMask registerBit(PhysReg reg) { return (1u << (int)reg); }
+std::vector<RegMask>
+collectForbiddenRegisters(const MFunction &function,
+                          const std::vector<BlockLiveness> &liveness) {
+  std::vector<RegMask> forbidden(function.vregs.size(), 0);
+  for (int b = 0; b < (int)function.blocks.size(); b++) {
+    LiveSet live = liveness[b].liveOut;
+    const auto &block = function.blocks[b];
+    for (int i = (int)block.instructions.size() - 1; i >= 0; i--) {
+      const auto &inst = block.instructions[i];
+      for (auto reg : getDefs(inst)) {
+        live.erase(reg);
+      }
+      RegMask mask = 0;
+      for (auto reg : getClobbers(inst)) {
+        mask |= registerBit(reg);
+      }
+      if (mask) {
+        for (auto reg : live) {
+          forbidden[reg] |= mask;
+        }
+      }
+      for (auto reg : getUses(inst)) {
+        live.insert(reg);
+      }
+    }
+  }
+  return forbidden;
+}
+std::vector<PhysReg> makeRegisterPool() {
+  std::vector<PhysReg> ans;
+  ans.push_back(PhysReg::T2);
+  ans.push_back(PhysReg::T3);
+  ans.push_back(PhysReg::T4);
+  ans.push_back(PhysReg::T5);
+  for (int i = 0; i < 8; i++) {
+    ans.push_back(locateArgument(i).reg);
+  }
+  for (auto reg : savedPool) {
+    ans.push_back(reg);
+  }
+  return ans;
+}
+PhysReg findFreeRegister(const std::vector<PhysReg> &pool,
+                         const std::set<PhysReg> &freeRegisters,
+                         RegMask forbidden) {
+  for (auto reg : pool) {
+    if (freeRegisters.find(reg) == freeRegisters.end()) {
+      continue;
+    } else if (forbidden & registerBit(reg)) {
+      continue;
+    }
+    return reg;
+  }
+  return PhysReg::Invalid;
+}
+int findSpillCandidate(const std::vector<int> &active,
+                       const RegisterAllocation &alloc, const LiveInterval &cur,
+                       RegMask forbidden) {
+  for (int pos = (int)active.size() - 1; pos >= 0; pos--) {
+    const LiveInterval &old = alloc.intervals[active[pos]];
+    if (old.end <= cur.end) {
+      return -1;
+    }
+    auto reg = alloc.registers[old.value];
+    if (forbidden & registerBit(reg)) {
+      continue;
+    }
+    return pos;
+  }
+  return -1;
 }
 void collectRematInfo(const MFunction &function, RegisterAllocation &alloc) {
   std::vector<int> defCount(function.vregs.size(), 0);
@@ -160,12 +237,11 @@ RegisterAllocation allocateRegisters(const MFunction &function,
     return ans;
   }
   std::vector<BlockLiveness> liveness = analyzeLiveness(function);
+  std::vector<RegMask> forbidden =
+      collectForbiddenRegisters(function, liveness);
   ans.intervals = buildLiveIntervals(function, liveness);
   std::set<PhysReg> freeRegisters;
-  static constexpr PhysReg pool[] = {PhysReg::S0, PhysReg::S1,  PhysReg::S2,
-                                     PhysReg::S3, PhysReg::S4,  PhysReg::S5,
-                                     PhysReg::S6, PhysReg::S7,  PhysReg::S8,
-                                     PhysReg::S9, PhysReg::S10, PhysReg::S11};
+  std::vector<PhysReg> pool = makeRegisterPool();
   for (auto reg : pool) {
     freeRegisters.insert(reg);
   }
@@ -185,23 +261,23 @@ RegisterAllocation allocateRegisters(const MFunction &function,
       freeRegisters.insert(ans.registers[old.value]);
       active.erase(active.begin());
     }
-    if (!freeRegisters.empty()) {
-      PhysReg reg = *freeRegisters.begin();
-      freeRegisters.erase(freeRegisters.begin());
-      ans.registers[interval.value] = reg;
-      active.push_back(i);
-      std::sort(active.begin(), active.end(), byEnd);
+    RegMask mask = forbidden[interval.value];
+    PhysReg reg = findFreeRegister(pool, freeRegisters, mask);
+    if (reg != PhysReg::Invalid) {
+      freeRegisters.erase(reg);
     } else {
-      const LiveInterval &last = ans.intervals[active.back()];
-      if (last.end > interval.end) {
-        PhysReg reg = ans.registers[last.value];
-        ans.registers[last.value] = PhysReg::Invalid;
-        active.pop_back();
-        ans.registers[interval.value] = reg;
-        active.push_back(i);
-        std::sort(active.begin(), active.end(), byEnd);
+      int pos = findSpillCandidate(active, ans, interval, mask);
+      if (pos == -1) {
+        continue;
       }
+      const LiveInterval &old = ans.intervals[active[pos]];
+      reg = ans.registers[old.value];
+      ans.registers[old.value] = PhysReg::Invalid;
+      active.erase(active.begin() + pos);
     }
+    ans.registers[interval.value] = reg;
+    active.push_back(i);
+    std::sort(active.begin(), active.end(), byEnd);
   }
   std::set<PhysReg> used;
   for (int i = 1; i < (int)ans.registers.size(); i++) {
@@ -210,7 +286,7 @@ RegisterAllocation allocateRegisters(const MFunction &function,
       used.insert(reg);
     }
   }
-  for (PhysReg reg : pool) {
+  for (PhysReg reg : savedPool) {
     if (used.find(reg) != used.end()) {
       ans.usedCalleeSaved.push_back(reg);
     }

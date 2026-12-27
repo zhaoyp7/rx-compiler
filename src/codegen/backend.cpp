@@ -5,6 +5,7 @@
 #include "codegen/mir.h"
 #include <ostream>
 #include <string>
+#include <utility>
 
 namespace rx::codegen {
 namespace {
@@ -173,15 +174,7 @@ bool AssemblyEmitter::emitFunction(const MFunction &function,
   for (auto [reg, offset] : frame.savedRegisters) {
     emitStoreWord(reg, offset);
   }
-  if (function.abi.returnKind == ReturnKind::Indirect) {
-    saveIncomingArgument(frame, function.abi.hiddenReturn,
-                         function.hiddenReturn);
-  }
-  for (int i = 0; i < (int)function.parameters.size(); i++) {
-    const MParameter &parameter = function.parameters[i];
-    const ABIArgument &argument = function.abi.arguments[i];
-    saveIncomingArgument(frame, argument.location, parameter.incoming);
-  }
+  receiveArguments(function, frame);
   for (int i = 0; i < (int)function.blocks.size(); i++) {
     out << blockLabel(functionIndex, i) << ":\n";
     for (const auto &inst : function.blocks[i].instructions) {
@@ -253,19 +246,7 @@ bool AssemblyEmitter::emitInstruction(const MFunction &function,
         << '\n';
   } else if (op == MOpcode::Call) {
     const CallInfo &call = instruction.call;
-    if (call.abi.returnKind == ReturnKind::Indirect) {
-      int offset = frame.objectOffsets[call.resultObject];
-      emitFrameAddress(call.abi.hiddenReturn.reg, offset);
-    }
-    for (int i = 0; i < (int)call.arguments.size(); i++) {
-      const ABIArgument &argument = call.abi.arguments[i];
-      if (argument.location.kind == ArgLocationKind::Register) {
-        loadVReg(frame, call.arguments[i].index, argument.location.reg);
-      } else {
-        PhysReg src = readVReg(frame, call.arguments[i].index, PhysReg::T0);
-        emitStoreWord(src, argument.location.stackOffset);
-      }
-    }
+    prepareCallArguments(frame, call);
     out << "  call " << call.callee << '\n';
     if (call.abi.returnKind == ReturnKind::Scalar &&
         instruction.result != InvalidVReg) {
@@ -382,6 +363,107 @@ void AssemblyEmitter::saveIncomingArgument(const FrameLayout &frame,
     PhysReg reg = resultReg(destination, PhysReg::T0);
     emitLoadWord(reg, offset);
     storeVReg(frame, destination, reg);
+  }
+}
+void AssemblyEmitter::emitRegisterMoves(std::vector<RegisterMove> moves) {
+  std::vector<RegisterMove> tmp;
+  for (auto move : moves) {
+    if (move.destination != move.source) {
+      tmp.push_back(move);
+    }
+  }
+  moves = tmp;
+  while (!moves.empty()) {
+    int cnt = -1;
+    for (int i = 0; i < (int)moves.size(); i++) {
+      bool flag = true;
+      for (int j = 0; j < (int)moves.size(); j++) {
+        if (moves[j].source == moves[i].destination) {
+          flag = false;
+          break;
+        }
+      }
+      if (flag) {
+        cnt = i;
+        break;
+      }
+    }
+    if (cnt != -1) {
+      const auto &move = moves[cnt];
+      out << "  mv " << registerName(move.destination) << ", "
+          << registerName(move.source) << '\n';
+      moves.erase(moves.begin() + cnt);
+      continue;
+    } else {
+      PhysReg saved = moves.front().destination;
+      out << "  mv t0, " << registerName(saved) << '\n';
+      for (auto &move : moves) {
+        if (move.source == saved) {
+          move.source = PhysReg::T0;
+        }
+      }
+    }
+  }
+}
+void AssemblyEmitter::receiveArguments(const MFunction &function,
+                                       const FrameLayout &frame) {
+  std::vector<std::pair<ArgLocation, VReg>> incoming;
+  if (function.abi.returnKind == ReturnKind::Indirect) {
+    incoming.push_back(
+        std::make_pair(function.abi.hiddenReturn, function.hiddenReturn));
+  }
+  for (int i = 0; i < (int)function.parameters.size(); i++) {
+    const MParameter &parameter = function.parameters[i];
+    const ABIArgument &argument = function.abi.arguments[i];
+    incoming.push_back(std::make_pair(argument.location, parameter.incoming));
+  }
+  std::vector<RegisterMove> moves;
+  for (auto [location, reg] : incoming) {
+    if (location.kind == ArgLocationKind::Register) {
+      PhysReg dst = allocation.registers[reg];
+      if (dst == PhysReg::Invalid) {
+        saveIncomingArgument(frame, location, reg);
+      } else {
+        moves.push_back(RegisterMove{dst, location.reg});
+      }
+    }
+  }
+  emitRegisterMoves(std::move(moves));
+  for (auto [location, reg] : incoming) {
+    if (location.kind == ArgLocationKind::Stack) {
+      saveIncomingArgument(frame, location, reg);
+    }
+  }
+}
+void AssemblyEmitter::prepareCallArguments(const FrameLayout &frame,
+                                           const CallInfo &call) {
+  std::vector<RegisterMove> moves;
+  for (int i = 0; i < (int)call.arguments.size(); i++) {
+    VReg reg = call.arguments[i].index;
+    const ArgLocation &loc = call.abi.arguments[i].location;
+    if (loc.kind == ArgLocationKind::Register) {
+      PhysReg src = allocation.registers[reg];
+      if (src != PhysReg::Invalid) {
+        moves.push_back(RegisterMove{loc.reg, src});
+      }
+    } else {
+      PhysReg src = readVReg(frame, reg, PhysReg::T0);
+      emitStoreWord(src, loc.stackOffset);
+    }
+  }
+  emitRegisterMoves(std::move(moves));
+  for (int i = 0; i < (int)call.arguments.size(); i++) {
+    VReg reg = call.arguments[i].index;
+    const ArgLocation &loc = call.abi.arguments[i].location;
+    if (loc.kind == ArgLocationKind::Register) {
+      if (allocation.registers[reg] == PhysReg::Invalid) {
+        loadVReg(frame, reg, loc.reg);
+      }
+    }
+  }
+  if (call.abi.returnKind == ReturnKind::Indirect) {
+    int offset = frame.objectOffsets[call.resultObject];
+    emitFrameAddress(call.abi.hiddenReturn.reg, offset);
   }
 }
 

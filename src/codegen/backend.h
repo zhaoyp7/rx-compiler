@@ -35,6 +35,11 @@ public:
   bool emit(const MModule &module);
 
 private:
+  struct RegisterMove {
+    PhysReg destination;
+    PhysReg source;
+  };
+  
   void loadVReg(const FrameLayout &frame, VReg value, PhysReg destination);
   void storeVReg(const FrameLayout &frame, VReg value, PhysReg source);
   PhysReg readVReg(const FrameLayout &frame, VReg value, PhysReg scratch);
@@ -52,6 +57,9 @@ private:
                             const ArgLocation &location, VReg destination);
   std::string blockLabel(int funcIdx, int blockIdx) const;
   std::string returnLabel(int funcIdx) const;
+  void emitRegisterMoves(std::vector<RegisterMove> moves);
+  void receiveArguments(const MFunction &function, const FrameLayout &frame);
+  void prepareCallArguments(const FrameLayout &frame, const CallInfo &call);
 
   AllocationMode mode;
   RegisterAllocation allocation;
